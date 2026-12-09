@@ -21,6 +21,49 @@ let selectedProvider = localStorage.getItem('loom-desktop-provider') || 'gemini'
 if (!MODEL_LABELS[selectedProvider]) selectedProvider = 'gemini';
 el('provider-select').value = selectedProvider;
 
+let selectedAudioIn = localStorage.getItem('loom-audio-in') || '';
+let selectedAudioOut = localStorage.getItem('loom-audio-out') || '';
+
+async function applyAudioSink(target) {
+  if (!selectedAudioOut || !target || typeof target.setSinkId !== 'function') return;
+  try {
+    await target.setSinkId(selectedAudioOut);
+  } catch (err) {
+    console.warn('setSinkId failed:', err);
+  }
+}
+
+function getMicConstraints() {
+  const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (selectedAudioIn) base.deviceId = { ideal: selectedAudioIn };
+  return { audio: base };
+}
+
+async function populateAudioDevices(requestPerm = false) {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  if (requestPerm && navigator.mediaDevices.getUserMedia) {
+    try {
+      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      for (const t of tmp.getTracks()) t.stop();
+    } catch {}
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const inSel = el('cfg-audio-in');
+  const outSel = el('cfg-audio-out');
+  if (!inSel || !outSel) return;
+  inSel.replaceChildren(new Option('系统默认麦克风', ''));
+  outSel.replaceChildren(new Option('系统默认扬声器', ''));
+  for (const d of devices) {
+    if (d.kind === 'audioinput' && d.deviceId !== 'default') {
+      inSel.add(new Option(d.label || `麦克风 (${d.deviceId.slice(0, 6)})`, d.deviceId));
+    } else if (d.kind === 'audiooutput' && d.deviceId !== 'default') {
+      outSel.add(new Option(d.label || `扬声器 (${d.deviceId.slice(0, 6)})`, d.deviceId));
+    }
+  }
+  inSel.value = selectedAudioIn;
+  outSel.value = selectedAudioOut;
+}
+
 // 实时语音 / 文本连接状态
 let socket = null;
 let connecting = null;
@@ -667,9 +710,8 @@ async function startVoiceCall() {
   }
   audioCtx = new AudioContext();
   await audioCtx.resume();
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+  await applyAudioSink(audioCtx);
+  micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints());
   await audioCtx.audioWorklet.addModule('/live-pcm.js');
   await connectLive();
   voiceActive = true;
@@ -962,9 +1004,9 @@ async function startViduVideoCall() {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前浏览器无法访问麦克风');
     audioCtx = new AudioContext();
     await audioCtx.resume();
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    await applyAudioSink(audioCtx);
+    await applyAudioSink(el('vidu-remote-video'));
+    micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints());
     await audioCtx.audioWorklet.addModule('/live-pcm.js');
     await connectLive();
     voiceActive = true;
@@ -1144,6 +1186,7 @@ async function openConfigModal(notice = '') {
     el('cfg-vidu-model').value = cfg.vidu.model || 'vidu-s3';
     el('cfg-vidu-image').value = cfg.vidu.avatar_image || '';
     el('cfg-vidu-voice').value = cfg.vidu.voice || '';
+    await populateAudioDevices(false);
     const thumb = el('cfg-avatar-thumb');
     if (cfg.vidu.avatar_image) {
       thumb.src = cfg.vidu.avatar_image + (cfg.vidu.avatar_image.startsWith('/') ? `?t=${Date.now()}` : '');
@@ -1181,6 +1224,17 @@ el('cfg-avatar-file').onchange = async e => {
 
 el('btn-config').onclick = () => openConfigModal();
 el('btn-close-config').onclick = () => el('config-dialog').close();
+el('btn-refresh-audio').onclick = () => populateAudioDevices(true);
+el('cfg-audio-in').onchange = () => {
+  selectedAudioIn = el('cfg-audio-in').value;
+  localStorage.setItem('loom-audio-in', selectedAudioIn);
+};
+el('cfg-audio-out').onchange = () => {
+  selectedAudioOut = el('cfg-audio-out').value;
+  localStorage.setItem('loom-audio-out', selectedAudioOut);
+  if (audioCtx) applyAudioSink(audioCtx);
+  applyAudioSink(el('vidu-remote-video'));
+};
 
 el('config-form').onsubmit = async e => {
   e.preventDefault();

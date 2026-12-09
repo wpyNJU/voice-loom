@@ -4,6 +4,7 @@ const MODEL_LABELS = {
   gemini: 'Gemini 4 Live',
   qwen: 'Qwen3.8 Omni Flash',
   doubao: '豆包 Seeduplex',
+  being: 'Being (后台直连)',
 };
 
 const TASK_LABELS = {
@@ -736,19 +737,68 @@ el('composer').onsubmit = async e => {
   const text = q.value.trim();
   if (!text) return;
   el('btn-send').disabled = true;
+  if (voiceActive) stopAudio();
+
+  q.value = '';
+  const userDiv = document.createElement('div');
+  userDiv.className = 'bubble user';
+  userDiv.textContent = text;
+  el('posts').append(userDiv);
+
+  const st = el('stream');
+  st.hidden = false;
+  st.dataset.model = MODEL_LABELS.being;
+  st.textContent = '';
+  el('timeline').scrollTop = el('timeline').scrollHeight;
+  setStatus('已直连发送给 Being，思考中…');
+
   try {
-    await connectLive();
-    stopAudio();
-    sendWs({ type: 'text', text });
-    q.value = '';
-    const div = document.createElement('div');
-    div.className = 'bubble user';
-    div.textContent = text;
-    el('posts').append(div);
-    el('timeline').scrollTop = el('timeline').scrollHeight;
-    setStatus(`${MODEL_LABELS[selectedProvider]} 思考中…`, true);
+    const res = await fetch('/local/desktop/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text }),
+    });
+    if (!res.ok) {
+      const errObj = await res.json().catch(() => ({}));
+      throw new Error(errObj.error || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const blocks = buf.split('\n\n');
+      buf = blocks.pop() || '';
+      for (const blk of blocks) {
+        let ev = 'message';
+        let dataStr = '';
+        for (const line of blk.split('\n')) {
+          if (line.startsWith('event:')) ev = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        let payload = {};
+        try { payload = JSON.parse(dataStr); } catch { continue; }
+        if (ev === 'delta' && payload.text) {
+          st.textContent += payload.text;
+          el('timeline').scrollTop = el('timeline').scrollHeight;
+        } else if (ev === 'status' && payload.text) {
+          setStatus(payload.text);
+        } else if (ev === 'error' && payload.error) {
+          throw new Error(payload.error);
+        }
+      }
+    }
+    st.hidden = true;
+    st.textContent = '';
+    await loadContext();
+    setStatus('Being 回复完成');
   } catch (err) {
-    setStatus(err.message, false);
+    st.hidden = true;
+    st.textContent = '';
+    setStatus(`发送失败：${err.message}`);
   } finally {
     el('btn-send').disabled = false;
   }

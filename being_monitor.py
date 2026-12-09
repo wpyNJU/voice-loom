@@ -312,12 +312,18 @@ class BeingMonitor:
                                 prev_scene = self.active_state["scene_id"]
                                 if prev_text:
                                     self._emit_stream_delta(prev_text, scene_id=prev_scene, force=True)
+                                    # 轮询到的其他平台流结束：只静默同步背景上下文，不触发语音模型主动开口复述
                                     self._broadcast(
                                         {
-                                            "type": "being_reply",
-                                            "origin": "active_stream",
-                                            "scene_id": prev_scene,
-                                            "text": prev_text,
+                                            "type": "being_ambient",
+                                            "items": [
+                                                {
+                                                    "scene_id": prev_scene,
+                                                    "scene_label": _scene_label(prev_scene),
+                                                    "role": "assistant",
+                                                    "content": prev_text,
+                                                }
+                                            ],
                                         }
                                     )
                                 self.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
@@ -370,12 +376,18 @@ class BeingMonitor:
                                     full_text = self._active_accumulated.strip()
                                     if full_text:
                                         self._emit_stream_delta(full_text, scene_id=scene_id, force=True)
+                                        # 轮询到的其他平台流结束：只静默同步背景上下文，不触发语音模型主动开口复述
                                         self._broadcast(
                                             {
-                                                "type": "being_reply",
-                                                "origin": str(active.get("origin") or "active_stream"),
-                                                "scene_id": scene_id,
-                                                "text": full_text,
+                                                "type": "being_ambient",
+                                                "items": [
+                                                    {
+                                                        "scene_id": scene_id,
+                                                        "scene_label": _scene_label(scene_id),
+                                                        "role": "assistant",
+                                                        "content": full_text,
+                                                    }
+                                                ],
                                             }
                                         )
                                     self._active_stream_id = ""

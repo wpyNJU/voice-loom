@@ -655,17 +655,19 @@ class Live:
                                             )
                                         await ws.send_json({"type":"being_feed_updated"})
                                     elif etype=="being_reply":
-                                        # Being 真实回复到达：排队等用户空闲时自然开口告知
+                                        # Being 真实回复到达：仅在语音通话中才排队主动开口告知
                                         await ws.send_json({"type":"being_feed_updated"})
-                                        pending_speak=(
-                                            "（后台 Being 刚刚完成了回复，请用你平时聊天的自然口语主动把重点结论告诉用户，不要生硬播报，不要再调工具）：\n"
-                                            + str(evt.get("text",""))[:3000]
-                                        )
+                                        if state["voice"]:
+                                            pending_speak=(
+                                                "（后台 Being 刚刚完成了回复，请用你平时聊天的自然口语主动把重点结论告诉用户，不要生硬播报，不要再调工具）：\n"
+                                                + str(evt.get("text",""))[:3000]
+                                            )
                                     elif etype=="being_error":
-                                        pending_speak=(
-                                            "（后台 Being 执行出错了，请用自然口语如实告诉用户出错原因）：\n"
-                                            + str(evt.get("error",""))
-                                        )
+                                        if state["voice"]:
+                                            pending_speak=(
+                                                "（后台 Being 执行出错了，请用自然口语如实告诉用户出错原因）：\n"
+                                                + str(evt.get("error",""))
+                                            )
                             else:
                                 await asyncio.sleep(0.5)
 
@@ -674,8 +676,8 @@ class Live:
                                 if not session(req)[0]:raise ValueError("设备会话已失效")
 
                             now=time.monotonic()
-                            if pending_speak and not state["playing"] and not state["busy"] and now-state["last_speech"]>=0.65:
-                                if not self.voices or ws in self.voices:
+                            if pending_speak and state["voice"] and not state["playing"] and not state["busy"] and now-state["last_speech"]>=0.65:
+                                if ws in self.voices:
                                     msg_to_say=pending_speak
                                     pending_speak=None
                                     state["busy"]=True

@@ -226,6 +226,26 @@
           <input id="cfg-being-token" type="password" placeholder="留空表示保持不变" autocomplete="off" />
         </label>
 
+        <div class="section-title">音频路由（用于飞书会议等虚拟声卡桥接）</div>
+        <div class="field-row">
+          <label class="field">
+            <span>🎙️ Epoch 听谁（输入设备）</span>
+            <select id="cfg-audio-in">
+              <option value="">系统默认麦克风</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🔊 Epoch 说给谁（输出设备）</span>
+            <select id="cfg-audio-out">
+              <option value="">系统默认扬声器</option>
+            </select>
+          </label>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button id="btn-refresh-audio" class="btn-mini" type="button">刷新音频设备列表</button>
+          <span class="muted">接飞书会议时：输入选 BlackHole 2ch，输出选 BlackHole 16ch</span>
+        </div>
+
         <div class="modal-footer">
           <span id="cfg-msg" class="muted"></span>
           <button id="btn-save-config" class="btn btn-primary" type="submit">保存配置</button>

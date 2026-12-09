@@ -1,0 +1,24 @@
+[Unit]
+Description=Loom mobile
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=loom-mobile
+StateDirectoryMode=0700
+WorkingDirectory=/opt/loom-mobile
+LoadCredential=chain:/etc/loom-mobile/tls/chain.pem
+LoadCredential=key:/etc/loom-mobile/tls/key.pem
+ExecStart=/opt/loom-mobile/venv/bin/python /opt/loom-mobile/server.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

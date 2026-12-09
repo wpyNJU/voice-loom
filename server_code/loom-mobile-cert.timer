@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Loom TLS certificate twice daily
+[Timer]
+OnCalendar=*-*-* 02,14:10:00
+RandomizedDelaySec=900
+Persistent=true
+[Install]
+WantedBy=timers.target

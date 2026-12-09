@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0d1117"><title>登录 · Loom</title>
+<style>
+*{box-sizing:border-box}html{color-scheme:dark;background:#0d1117}body{margin:0;color:#e6edf3;font:16px/1.55 "Segoe UI",system-ui,sans-serif}main{max-width:440px;margin:auto;min-height:100svh;display:flex;flex-direction:column;justify-content:center;padding:32px 24px 12vh}.wordmark{display:flex;align-items:center;gap:11px;font:600 23px/1.25 ui-monospace,monospace;letter-spacing:-1px}.dot{width:11px;height:11px;background:#7fb99b;border-radius:50%}h1{font-size:29px;letter-spacing:-.04em;margin:48px 0 4px}p{font-size:14px;color:#94a0ae;margin:0 0 28px}label{display:block;color:#b7c0cc;font-size:14px;margin:18px 0 7px}input,button{width:100%;font:inherit;border-radius:10px;padding:13px 14px}input{color:#e6edf3;background:#151b22;border:1px solid #323c49}input:focus-visible{outline:2px solid #85b9f3;outline-offset:2px}button{border:0;background:#aed1fa;color:#10243c;font-weight:650;margin-top:25px;cursor:pointer}button:disabled{opacity:.55}#error{color:#ffab9f;min-height:1.5em;margin:12px 0}small{color:#82909f;font-size:12px}
+</style><script src="/device.js"></script></head><body><main><div class="wordmark"><i class="dot"></i>Loom</div><h1>登录你的 Being</h1><p>在这台设备上继续与 Being 对话。</p><form><label for="user">账号</label><input id="user" name="username" autocomplete="username" value="" placeholder="输入账号" required><label for="password">Being token</label><input id="password" name="password" type="password" autocomplete="current-password" required><button>登录并信任此设备</button><p id="error" role="alert"></p></form><small>最多信任两台设备。下次打开可直接进入。</small></main>
+<script>
+const form=document.querySelector('form'),error=document.querySelector('#error');
+form.onsubmit=async e=>{
+  e.preventDefault();error.textContent='';form.querySelector('button').disabled=true;
+  try{
+    if(!isSecureContext || !crypto.subtle) throw Error('请通过 HTTPS 或本机 localhost 地址登录。');
+    const label=/iPhone/.test(navigator.userAgent)?'iPhone':/iPad/.test(navigator.userAgent)?'iPad':/Android/.test(navigator.userAgent)?'Android':/Windows/.test(navigator.userAgent)?'Windows 浏览器':'浏览器';
+    const body={account:form.elements.username.value.trim(),password:form.elements.password.value.trim(),pub:await loomPublicKey(),label};
+    const res=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!res.ok) throw Error((await res.json()).error||'登录失败');
+    location.replace('/');
+  }catch(err){error.textContent=err.message;}finally{form.querySelector('button').disabled=false;}
+};
+</script></body></html>

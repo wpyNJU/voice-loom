@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Loom Desktop</title>
+  <link rel="stylesheet" href="/web/desktop.css" />
+  <!-- Alibaba Cloud ARTC Web SDK (Vidu S3 实时数字人音视频通道) -->
+  <script src="https://g.alicdn.com/apsara-media-box/imp-web-rtc/7.3.4/aliyun-rtc-sdk.js" defer></script>
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="conn-dot"></span>
+        <h1>Loom Desktop</h1>
+        <span class="being-pill" id="being-name-pill">加载中…</span>
+        <button id="relay-pill" class="relay-pill" type="button" title="Being 实时运行状态">Being: 检测中…</button>
+      </div>
+
+      <div class="topbar-controls">
+        <label class="model-picker">
+          <span>实时模型</span>
+          <select id="provider-select">
+            <option value="gemini">Gemini 4 Live</option>
+            <option value="qwen">Qwen3.8 Omni Flash</option>
+            <option value="doubao">豆包 Seeduplex</option>
+          </select>
+        </label>
+
+        <button id="btn-voice" class="btn btn-call" type="button" aria-pressed="false">
+          <span class="icon">📞</span><span class="label">语音通话</span>
+        </button>
+
+        <button id="btn-video" class="btn btn-vidu" type="button" aria-pressed="false">
+          <span class="icon">📹</span><span class="label">视频通话 · Vidu</span>
+        </button>
+
+        <button id="btn-config" class="btn btn-ghost" type="button">
+          <span class="icon">⚙️</span><span class="label">配置与密钥</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- 左侧：上下文查看器 -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>上下文检视</h2>
+          <div class="sidebar-actions">
+            <button id="btn-refresh-ctx" class="btn-mini" type="button" title="刷新上下文">刷新</button>
+            <button id="btn-export-ctx" class="btn-mini" type="button" title="让 Being 导出最新上下文">导出</button>
+          </div>
+        </div>
+
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="tasks" type="button">全会话流</button>
+          <button class="tab" data-tab="persona" type="button">身份设定</button>
+          <button class="tab" data-tab="history" type="button">Being 历史</button>
+          <button class="tab" data-tab="raw" type="button">完整上下文</button>
+        </nav>
+
+        <div class="sidebar-search">
+          <input id="ctx-search" type="search" placeholder="筛选上下文关键词…" />
+        </div>
+
+        <div class="sidebar-body">
+          <section id="tab-tasks" class="tab-panel active"></section>
+          <section id="tab-persona" class="tab-panel"></section>
+          <section id="tab-history" class="tab-panel"></section>
+          <section id="tab-raw" class="tab-panel">
+            <div class="raw-toolbar">
+              <span id="raw-meta" class="muted"></span>
+              <button id="btn-copy-ctx" class="btn-mini" type="button">复制 JSON</button>
+            </div>
+            <pre id="raw-json" class="code-box"></pre>
+          </section>
+        </div>
+      </aside>
+
+      <!-- 右侧：音视频通话舞台 + 实时对话 -->
+      <main class="stage">
+        <!-- Vidu 视频通话区（通话时展开） -->
+        <section id="vidu-stage" class="vidu-stage" hidden>
+          <div class="vidu-stage-header">
+            <div class="vidu-title">
+              <span class="live-badge" id="vidu-live-badge">VIDU S3</span>
+              <strong id="vidu-status-text">准备连接 Vidu 实时数字人…</strong>
+              <span id="vidu-timer" class="timer">00:00</span>
+            </div>
+            <div class="vidu-header-actions">
+              <button id="btn-vidu-log-toggle" class="btn-mini" type="button">信令日志</button>
+              <button id="btn-vidu-hangup-top" class="btn-mini btn-danger" type="button">挂断</button>
+            </div>
+          </div>
+
+          <div class="vidu-canvas">
+            <div id="vidu-remote-container" class="vidu-remote">
+              <video id="vidu-remote-video" autoplay playsinline></video>
+              <div id="vidu-placeholder" class="vidu-placeholder">
+                <img id="vidu-avatar-preview" alt="数字人预览" hidden />
+                <div class="vidu-placeholder-text" id="vidu-placeholder-text">等待数字人视频流…</div>
+              </div>
+            </div>
+
+            <div id="vidu-local-pip" class="vidu-local-pip" hidden>
+              <video id="vidu-local-video" autoplay playsinline muted></video>
+              <span class="pip-label">本地摄像头</span>
+            </div>
+          </div>
+
+          <div class="vidu-controls">
+            <button id="btn-vidu-mic" class="btn btn-ghost" type="button" aria-pressed="true">🎙️ 麦克风开</button>
+            <button id="btn-vidu-cam" class="btn btn-ghost" type="button" aria-pressed="false">🚫 摄像头关</button>
+            <button id="btn-vidu-interrupt" class="btn btn-ghost" type="button">✋ 打断说话</button>
+            <div class="vidu-text-bar">
+              <input id="vidu-text-input" type="text" placeholder="视频通话中发送文字指令给数字人…" />
+              <button id="btn-vidu-send-text" class="btn btn-ghost" type="button">发送</button>
+            </div>
+            <button id="btn-vidu-hangup" class="btn btn-danger" type="button">挂断视频</button>
+          </div>
+
+          <div id="vidu-log-drawer" class="vidu-log-drawer" hidden>
+            <div class="vidu-log-cols">
+              <div>
+                <div class="drawer-label">实时信令 / RTC 日志</div>
+                <pre id="vidu-log" class="code-box small"></pre>
+              </div>
+              <div>
+                <div class="drawer-label">本次注入给 Vidu 的上下文 Persona</div>
+                <pre id="vidu-persona-preview" class="code-box small"></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 语音通话条（仅语音通话时显示） -->
+        <section id="voice-banner" class="voice-banner" hidden>
+          <div class="voice-info">
+            <span class="pulse-ring"></span>
+            <div>
+              <strong id="voice-banner-title">语音通话中</strong>
+              <div id="voice-banner-sub" class="muted">实时双向语音 · 可随时打断</div>
+            </div>
+          </div>
+          <div class="voice-right">
+            <span id="voice-timer" class="timer">00:00</span>
+            <button id="btn-voice-end" class="btn btn-danger" type="button">结束通话</button>
+          </div>
+        </section>
+
+        <!-- 对话时间线 -->
+        <section id="timeline" class="timeline" aria-label="对话记录">
+          <div id="posts"></div>
+          <div id="stream" class="bubble assistant streaming" hidden></div>
+        </section>
+
+        <!-- 底部输入栏 -->
+        <footer class="composer-wrap">
+          <div class="status-bar">
+            <span id="status-text">正在初始化…</span>
+            <span id="status-hint" class="muted">Enter 发送 · Shift+Enter 换行</span>
+          </div>
+          <form id="composer" class="composer">
+            <textarea id="question" rows="1" maxlength="16000" placeholder="输入消息与 Loom 对话…"></textarea>
+            <button id="btn-send" class="btn btn-primary" type="submit">发送</button>
+          </form>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <!-- 配置与密钥弹窗 -->
+  <dialog id="config-dialog" class="modal">
+    <div class="modal-header">
+      <h3>配置与 API Keys</h3>
+      <button id="btn-close-config" class="btn-mini" type="button">关闭</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="section-title">已加载的本地凭据</div>
+      <div id="keys-status-grid" class="keys-grid"></div>
+
+      <form id="config-form" class="config-form">
+        <div class="section-title">Vidu 视频通话配置（Vidu S3 实时数字人）</div>
+
+        <label class="field">
+          <span>Vidu API Key（<code>Authorization: Token vda_xxx</code>）</span>
+          <input id="cfg-vidu-key" type="password" placeholder="留空表示保持当前密钥不变" autocomplete="off" />
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Vidu API Host</span>
+            <select id="cfg-vidu-host">
+              <option value="https://api.vidu.cn">国内区 · https://api.vidu.cn</option>
+              <option value="https://api.vidu.com">国际区 · https://api.vidu.com</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>模型版本</span>
+            <input id="cfg-vidu-model" type="text" value="vidu-s3" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>数字人形象图片（支持本地图片自动转 Base64，或填写公网 URL）</span>
+          <div style="display:flex;gap:8px;align-items:center">
+            <img id="cfg-avatar-thumb" alt="数字人头像" style="width:52px;height:52px;border-radius:10px;object-fit:cover;border:1px solid var(--border);background:#080c12" hidden />
+            <input id="cfg-vidu-image" type="text" placeholder="/local/vidu/avatar 或 https://example.com/avatar.png" style="flex:1" />
+            <label class="btn btn-ghost" style="cursor:pointer;white-space:nowrap">
+              选本地图
+              <input id="cfg-avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            </label>
+          </div>
+        </label>
+
+        <label class="field">
+          <span>数字人音色 ID（<code>avatar.voice</code>，可选，留空用默认音色）</span>
+          <input id="cfg-vidu-voice" type="text" placeholder="可选" />
+        </label>
+
+        <div class="section-title">Being 连接（全场景实时监视与后台查询）</div>
+        <label class="field">
+          <span>Being Token（支持直接粘贴整条 Loom 链接）</span>
+          <input id="cfg-being-token" type="password" placeholder="留空表示保持不变" autocomplete="off" />
+        </label>
+
+        <div class="modal-footer">
+          <span id="cfg-msg" class="muted"></span>
+          <button id="btn-save-config" class="btn btn-primary" type="submit">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/web/desktop.js"></script>
+</body>
+</html>

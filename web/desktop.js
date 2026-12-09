@@ -984,6 +984,7 @@ async function joinViduAliRtc(rtc, subscribeOnly = true) {
   remoteVideo.onplaying = () => {
     el('vidu-placeholder').hidden = true;
     viduLog(`远端数字人视频已开始播放 (${remoteVideo.videoWidth}x${remoteVideo.videoHeight})`);
+    syncVirtualCamWindow();
   };
   const attachRemote = userId => {
     try {
@@ -1104,6 +1105,7 @@ async function detachViduLayer() {
   }
   el('vidu-remote-video').srcObject = null;
   el('vidu-stage').hidden = true;
+  syncVirtualCamWindow();
   if (voiceActive) {
     el('voice-banner').hidden = false;
     el('voice-banner-title').textContent = `${MODEL_LABELS[selectedProvider]} 纯语音通话中`;
@@ -1143,6 +1145,60 @@ el('btn-vidu-mic').onclick = async () => {
   for (const t of micStream?.getAudioTracks() || []) t.enabled = viduMicOn;
   el('btn-vidu-mic').textContent = viduMicOn ? '🎙️ 麦克风开' : '🔇 麦克风关';
 };
+
+// ==================== 3.5 纯净数字人画布（供 OBS 虚拟摄像头采集） ====================
+
+let vcamWin = null;
+
+function syncVirtualCamWindow() {
+  if (!vcamWin || vcamWin.closed) return;
+  const doc = vcamWin.document;
+  const v = doc.getElementById('vcam-video');
+  const img = doc.getElementById('vcam-avatar');
+  if (!v || !img) return;
+
+  const srcVideo = el('vidu-remote-video');
+  const liveStream = srcVideo?.srcObject || (viduActive && typeof srcVideo?.captureStream === 'function' ? srcVideo.captureStream() : null);
+  if (viduActive && liveStream) {
+    if (v.srcObject !== liveStream) v.srcObject = liveStream;
+    v.play().catch(() => {});
+    v.style.display = 'block';
+    img.style.display = 'none';
+  } else {
+    v.srcObject = null;
+    v.style.display = 'none';
+    img.style.display = 'block';
+  }
+}
+
+function openVirtualCamWindow() {
+  if (vcamWin && !vcamWin.closed) {
+    vcamWin.focus();
+    syncVirtualCamWindow();
+    return;
+  }
+  vcamWin = window.open('', 'loom-virtual-camera', 'width=960,height=540,menubar=no,toolbar=no,location=no,status=no');
+  if (!vcamWin) {
+    setStatus('浏览器拦截了弹窗，请允许本页弹出窗口后再点「虚拟摄像头画布」', false);
+    return;
+  }
+  const avatarUrl = `${location.origin}/local/vidu/avatar?t=${Date.now()}`;
+  vcamWin.document.open();
+  vcamWin.document.write(`<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Loom Virtual Camera</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  img, video { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: cover; }
+  video { display: none; }
+</style></head><body>
+  <img id="vcam-avatar" src="${avatarUrl}" alt="Epoch Avatar" />
+  <video id="vcam-video" autoplay muted playsinline></video>
+</body></html>`);
+  vcamWin.document.close();
+  setTimeout(syncVirtualCamWindow, 120);
+}
+
+el('btn-vcam-window').onclick = openVirtualCamWindow;
 
 // ==================== 4. 配置与密钥弹窗 ====================
 

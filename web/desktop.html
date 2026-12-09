@@ -28,12 +28,12 @@
           </select>
         </label>
 
-        <button id="btn-voice" class="btn btn-call" type="button" aria-pressed="false">
-          <span class="icon">📞</span><span class="label">语音通话</span>
+        <button id="btn-call" class="btn btn-vidu" type="button" aria-pressed="false">
+          <span class="icon">📹</span><span class="label">开始通话</span>
         </button>
 
-        <button id="btn-video" class="btn btn-vidu" type="button" aria-pressed="false">
-          <span class="icon">📹</span><span class="label">视频通话 · Vidu</span>
+        <button id="btn-toggle-avatar" class="btn btn-ghost" type="button" hidden>
+          <span class="icon">🎙️</span><span class="label">切纯语音</span>
         </button>
 
         <button id="btn-config" class="btn btn-ghost" type="button">
@@ -111,13 +111,13 @@
 
           <div class="vidu-controls">
             <button id="btn-vidu-mic" class="btn btn-ghost" type="button" aria-pressed="true">🎙️ 麦克风开</button>
-            <button id="btn-vidu-cam" class="btn btn-ghost" type="button" aria-pressed="false">🚫 摄像头关</button>
+            <button id="btn-vidu-cam" class="btn btn-ghost" type="button">📷 关画面（切纯语音）</button>
             <button id="btn-vidu-interrupt" class="btn btn-ghost" type="button">✋ 打断说话</button>
             <div class="vidu-text-bar">
-              <input id="vidu-text-input" type="text" placeholder="视频通话中发送文字指令给数字人…" />
+              <input id="vidu-text-input" type="text" placeholder="通话中发送文字消息…" />
               <button id="btn-vidu-send-text" class="btn btn-ghost" type="button">发送</button>
             </div>
-            <button id="btn-vidu-hangup" class="btn btn-danger" type="button">挂断视频</button>
+            <button id="btn-vidu-hangup" class="btn btn-danger" type="button">挂断通话</button>
           </div>
 
           <div id="vidu-log-drawer" class="vidu-log-drawer" hidden>
@@ -145,7 +145,8 @@
           </div>
           <div class="voice-right">
             <span id="voice-timer" class="timer">00:00</span>
-            <button id="btn-voice-end" class="btn btn-danger" type="button">结束通话</button>
+            <button id="btn-voice-to-vidu" class="btn btn-vidu" type="button">📹 开数字人画面</button>
+            <button id="btn-voice-end" class="btn btn-danger" type="button">挂断通话</button>
           </div>
         </section>
 
@@ -254,6 +255,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/web/desktop.js?v=20261209"></script>
+  <script type="module" src="/web/desktop.js?v=20261209b"></script>
 </body>
 </html>

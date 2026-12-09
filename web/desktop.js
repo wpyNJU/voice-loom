@@ -682,8 +682,32 @@ async function connectLive() {
   }
 }
 
-async function endVoiceCall() {
+function updateCallButtons() {
+  const callBtn = el('btn-call');
+  const toggleBtn = el('btn-toggle-avatar');
+  if (!voiceActive) {
+    callBtn.setAttribute('aria-pressed', 'false');
+    callBtn.querySelector('.icon').textContent = '📹';
+    callBtn.querySelector('.label').textContent = '开始通话';
+    toggleBtn.hidden = true;
+    return;
+  }
+  callBtn.setAttribute('aria-pressed', 'true');
+  callBtn.querySelector('.icon').textContent = '📞';
+  callBtn.querySelector('.label').textContent = '挂断通话';
+  toggleBtn.hidden = false;
+  if (viduActive) {
+    toggleBtn.querySelector('.icon').textContent = '🎙️';
+    toggleBtn.querySelector('.label').textContent = '关画面 · 切纯语音';
+  } else {
+    toggleBtn.querySelector('.icon').textContent = '📹';
+    toggleBtn.querySelector('.label').textContent = '开数字人画面';
+  }
+}
+
+async function endCall() {
   stoppingVoice = true;
+  if (viduActive) await detachViduLayer();
   voiceActive = false;
   stopAudio();
   clearInterval(voiceTimerId);
@@ -694,20 +718,23 @@ async function endVoiceCall() {
   for (const t of micStream?.getTracks() || []) t.stop();
   if (audioCtx) await audioCtx.close().catch(() => {});
   audioCtx = micStream = pcmNode = micSource = muteGain = null;
+  viduMicOn = true;
+  el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
   sendWs({ type: 'voice', on: false });
 
-  el('btn-voice').setAttribute('aria-pressed', 'false');
-  el('btn-voice').querySelector('.label').textContent = '语音通话';
   el('voice-banner').hidden = true;
+  el('vidu-stage').hidden = true;
+  updateCallButtons();
   stoppingVoice = false;
-  setStatus('语音通话已结束');
+  setStatus('通话已结束');
 }
 
-async function startVoiceCall() {
-  if (viduActive) await hangupVidu();
+async function startCall() {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('当前浏览器无法访问麦克风');
   }
+  viduMicOn = true;
+  el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
   audioCtx = new AudioContext();
   await audioCtx.resume();
   await applyAudioSink(audioCtx);
@@ -722,7 +749,7 @@ async function startVoiceCall() {
   muteGain.gain.value = 0;
 
   pcmNode.port.onmessage = e => {
-    if (!voiceActive || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 256000) return;
+    if (!voiceActive || !viduMicOn || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 256000) return;
     const bytes = new Uint8Array(e.data.pcm);
     sendWs({ type: 'audio', data: btoa(String.fromCharCode(...bytes)), speaking: e.data.speaking });
   };
@@ -732,32 +759,70 @@ async function startVoiceCall() {
   pcmNode.connect(muteGain);
   muteGain.connect(audioCtx.destination);
 
-  el('btn-voice').setAttribute('aria-pressed', 'true');
-  el('btn-voice').querySelector('.label').textContent = '结束语音';
-  el('voice-banner').hidden = false;
-  el('voice-banner-title').textContent = `${MODEL_LABELS[selectedProvider]} 语音通话中`;
   voiceStartAt = Date.now();
   el('voice-timer').textContent = '00:00';
+  el('vidu-timer').textContent = '00:00';
+  clearInterval(voiceTimerId);
   voiceTimerId = setInterval(() => {
-    el('voice-timer').textContent = fmtDuration(Date.now() - voiceStartAt);
+    const t = fmtDuration(Date.now() - voiceStartAt);
+    el('voice-timer').textContent = t;
+    el('vidu-timer').textContent = t;
   }, 1000);
-  setStatus(`${MODEL_LABELS[selectedProvider]} 语音通话中`, true);
+
+  // 默认直接开启 Vidu 数字人视频模式；若未配置 Vidu Key 或启动失败则自动降级为纯语音模式
+  const cfg = await apiJson('/local/desktop/config').catch(() => null);
+  viduConfig = cfg;
+  if (cfg?.keys?.vidu?.configured && (cfg.vidu.avatar_image || cfg.vidu.has_local_avatar)) {
+    try {
+      await attachViduLayer(cfg);
+      return;
+    } catch (err) {
+      setStatus(`Vidu 启动失败（已自动降级为纯语音）：${err.message}`, true);
+    }
+  }
+  el('vidu-stage').hidden = true;
+  el('voice-banner').hidden = false;
+  el('voice-banner-title').textContent = `${MODEL_LABELS[selectedProvider]} 纯语音通话中`;
+  updateCallButtons();
+  setStatus(`${MODEL_LABELS[selectedProvider]} 纯语音通话中`, true);
 }
 
-el('btn-voice').onclick = async () => {
-  const btn = el('btn-voice');
+el('btn-call').onclick = async () => {
+  const btn = el('btn-call');
   btn.disabled = true;
   try {
-    if (voiceActive) await endVoiceCall();
-    else await startVoiceCall();
+    if (voiceActive) await endCall();
+    else await startCall();
   } catch (err) {
-    await endVoiceCall();
-    setStatus(`语音通话启动失败：${err.message}`, false);
+    await endCall();
+    setStatus(`通话启动失败：${err.message}`, false);
   } finally {
     btn.disabled = false;
   }
 };
-el('btn-voice-end').onclick = () => endVoiceCall();
+el('btn-voice-end').onclick = () => endCall();
+el('btn-toggle-avatar').onclick = async () => {
+  if (!voiceActive) return;
+  const btn = el('btn-toggle-avatar');
+  btn.disabled = true;
+  try {
+    if (viduActive) {
+      await detachViduLayer();
+    } else {
+      const cfg = await apiJson('/local/desktop/config');
+      if (!cfg.keys.vidu.configured || (!cfg.vidu.avatar_image && !cfg.vidu.has_local_avatar)) {
+        openConfigModal('请先填写以 vda_ 开头的 Vidu API Key，再开启数字人画面。');
+        return;
+      }
+      await attachViduLayer(cfg);
+    }
+  } catch (err) {
+    setStatus(`切换画面失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+};
+el('btn-voice-to-vidu').onclick = () => el('btn-toggle-avatar').click();
 
 el('provider-select').onchange = async () => {
   selectedProvider = el('provider-select').value;
@@ -768,7 +833,17 @@ el('provider-select').onchange = async () => {
   prev?.close();
   setStatus(`已切换模型：${MODEL_LABELS[selectedProvider]}`, false);
   if (voiceActive) {
-    try { await connectLive(); } catch (err) { setStatus(err.message, false); }
+    try {
+      await connectLive();
+      sendWs({ type: 'voice', on: true });
+      if (viduActive && viduLiveId) {
+        sendWs({ type: 'vidu_attach', live_id: viduLiveId });
+        el('vidu-live-badge').textContent = `VIDU S3 · ${MODEL_LABELS[selectedProvider]}`;
+        el('vidu-status-text').textContent = `${MODEL_LABELS[selectedProvider]} · Vidu 视频通话中`;
+      } else {
+        el('voice-banner-title').textContent = `${MODEL_LABELS[selectedProvider]} 纯语音通话中`;
+      }
+    } catch (err) { setStatus(err.message, false); }
   }
   loadContext();
 };
@@ -957,37 +1032,22 @@ async function joinViduAliRtc(rtc, subscribeOnly = true) {
   el('vidu-placeholder-text').textContent = '已加入视频房间，等待数字人画面…';
 }
 
-async function startViduVideoCall() {
-  if (voiceActive) await endVoiceCall();
-
-  const cfg = await apiJson('/local/desktop/config');
-  viduConfig = cfg;
-  if (!cfg.keys.vidu.configured || (!cfg.vidu.avatar_image && !cfg.vidu.has_local_avatar)) {
-    openConfigModal('请先填写以 vda_ 开头的 Vidu API Key，再发起视频通话。');
-    return;
-  }
-
+async function attachViduLayer(cfg) {
   viduActive = true;
   viduSeq = 0;
-  viduMicOn = true;
-  viduCamOn = false;
-  el('vidu-live-badge').textContent = `VIDU S3 组件版 · ${MODEL_LABELS[selectedProvider]}`;
-  el('btn-vidu-cam').textContent = '🚫 摄像头关';
-  el('btn-vidu-cam').setAttribute('aria-pressed', 'false');
-  el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
+  el('vidu-live-badge').textContent = `VIDU S3 · ${MODEL_LABELS[selectedProvider]}`;
   el('vidu-local-pip').hidden = true;
   el('vidu-log').textContent = '';
+  el('voice-banner').hidden = true;
   el('vidu-stage').hidden = false;
   el('vidu-placeholder').hidden = false;
   el('vidu-avatar-preview').src = cfg.vidu.avatar_image || '/local/vidu/avatar';
   el('vidu-avatar-preview').hidden = false;
-  el('vidu-placeholder-text').textContent = `正在启动 ${MODEL_LABELS[selectedProvider]} + Vidu S3 组件版数字人…`;
-  el('vidu-status-text').textContent = '正在建立语音模型与 Vidu 组件版桥接…';
-  el('btn-video').setAttribute('aria-pressed', 'true');
-  el('btn-video').querySelector('.label').textContent = '挂断视频';
+  el('vidu-placeholder-text').textContent = `正在启动 ${MODEL_LABELS[selectedProvider]} + Vidu S3 数字人画面…`;
+  el('vidu-status-text').textContent = '正在连接 Vidu S3 数字人…';
+  updateCallButtons();
 
   try {
-    // 1. 先创建 Vidu S3 组件版会话（托管 AliRTC + 后端 24kHz PCM 驱动 WS）
     viduLog(`POST /local/vidu/component/session (model=${cfg.vidu.model}, voice_brain=${MODEL_LABELS[selectedProvider]})`);
     const session = await apiJson('/local/vidu/component/session', {
       method: 'POST',
@@ -995,39 +1055,15 @@ async function startViduVideoCall() {
     });
     viduLiveId = session.live_id || session.live?.id || '';
     el('vidu-persona-preview').textContent =
-      `对话大脑：${MODEL_LABELS[selectedProvider]}（完整 Epoch 上下文 + Being 任务工具）\n` +
+      `对话大脑：${MODEL_LABELS[selectedProvider]}（完整 Epoch 上下文 + 全场景监控）\n` +
       `渲染引擎：Vidu S3 Component (24kHz PCM 裸流驱动)\n` +
       `会话 ID：${viduLiveId}`;
     viduLog(`Vidu 组件版会话与 PCM 驱动通道就绪: live_id=${viduLiveId}`);
 
-    // 2. 启动 Loom 自有语音模型 + 本地麦克风采集
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前浏览器无法访问麦克风');
-    audioCtx = new AudioContext();
-    await audioCtx.resume();
-    await applyAudioSink(audioCtx);
+    stopAudio();
     await applyAudioSink(el('vidu-remote-video'));
-    micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints());
-    await audioCtx.audioWorklet.addModule('/live-pcm.js');
-    await connectLive();
-    voiceActive = true;
-
-    micSource = audioCtx.createMediaStreamSource(micStream);
-    pcmNode = new AudioWorkletNode(audioCtx, 'loom-pcm');
-    muteGain = audioCtx.createGain();
-    muteGain.gain.value = 0;
-    pcmNode.port.onmessage = e => {
-      if (!voiceActive || !viduMicOn || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 256000) return;
-      const bytes = new Uint8Array(e.data.pcm);
-      sendWs({ type: 'audio', data: btoa(String.fromCharCode(...bytes)), speaking: e.data.speaking });
-    };
     sendWs({ type: 'vidu_attach', live_id: viduLiveId });
-    sendWs({ type: 'voice', on: true });
-    micSource.connect(pcmNode);
-    pcmNode.connect(muteGain);
-    muteGain.connect(audioCtx.destination);
-    viduLog(`已将 ${MODEL_LABELS[selectedProvider]} 24kHz 音频流桥接到 Vidu live_id=${viduLiveId}`);
 
-    // 3. 加入 Vidu 托管 AliRTC 房间拉取口型同步的数字人音视频流
     const rtcInfo = session.rtc || session.managed_rtc || session.rtc_info;
     if (rtcInfo) {
       await joinViduAliRtc(rtcInfo, true);
@@ -1035,27 +1071,17 @@ async function startViduVideoCall() {
       viduLog('响应中未包含 rtc/managed_rtc 字段: ' + JSON.stringify(session));
     }
 
-    viduStartAt = Date.now();
-    el('vidu-timer').textContent = '00:00';
-    viduTimerId = setInterval(() => {
-      el('vidu-timer').textContent = fmtDuration(Date.now() - viduStartAt);
-    }, 1000);
-    el('vidu-status-text').textContent = `${MODEL_LABELS[selectedProvider]} → Vidu 视频通话中`;
+    el('vidu-status-text').textContent = `${MODEL_LABELS[selectedProvider]} · Vidu 视频通话中`;
     setStatus(`视频通话中（${MODEL_LABELS[selectedProvider]} 驱动 Vidu S3）`, true);
   } catch (err) {
     viduLog(`错误: ${err.message}`);
-    el('vidu-status-text').textContent = `连接失败：${err.message}`;
-    el('vidu-placeholder-text').textContent = err.message;
-    el('vidu-log-drawer').hidden = false;
+    await detachViduLayer();
+    throw err;
   }
 }
 
-async function hangupVidu() {
-  if (!viduActive) return;
+async function detachViduLayer() {
   viduActive = false;
-  clearInterval(viduTimerId);
-  viduTimerId = null;
-
   sendWs({ type: 'vidu_detach' });
   if (viduLiveId) {
     await apiJson('/local/vidu/component/stop', {
@@ -1064,40 +1090,31 @@ async function hangupVidu() {
     }).catch(() => {});
     viduLiveId = '';
   }
-  if (voiceActive) {
-    await endVoiceCall();
-  }
-
   try { viduWs?.close(); } catch {}
   viduWs = null;
-
   if (viduRtc) {
     try { await viduRtc.leaveChannel(); } catch {}
     viduRtc = null;
   }
-  for (const t of viduLocalStream?.getTracks() || []) t.stop();
-  viduLocalStream = null;
-  el('vidu-local-video').srcObject = null;
   el('vidu-remote-video').srcObject = null;
-  el('vidu-local-pip').hidden = true;
-
   el('vidu-stage').hidden = true;
-  el('btn-video').setAttribute('aria-pressed', 'false');
-  el('btn-video').querySelector('.label').textContent = '视频通话 · Vidu';
-  setStatus('Vidu 视频通话已结束');
+  if (voiceActive) {
+    el('voice-banner').hidden = false;
+    el('voice-banner-title').textContent = `${MODEL_LABELS[selectedProvider]} 纯语音通话中`;
+    setStatus(`已关闭数字人画面，无缝切换为 ${MODEL_LABELS[selectedProvider]} 纯语音通话`, true);
+  }
+  updateCallButtons();
 }
 
-el('btn-video').onclick = async () => {
-  if (viduActive) await hangupVidu();
-  else await startViduVideoCall();
-};
-el('btn-vidu-hangup').onclick = hangupVidu;
-el('btn-vidu-hangup-top').onclick = hangupVidu;
+el('btn-vidu-hangup').onclick = endCall;
+el('btn-vidu-hangup-top').onclick = endCall;
+el('btn-vidu-cam').onclick = () => el('btn-toggle-avatar').click();
 el('btn-vidu-log-toggle').onclick = () => {
   el('vidu-log-drawer').hidden = !el('vidu-log-drawer').hidden;
 };
 el('btn-vidu-interrupt').onclick = () => {
-  sendViduSignal(7, { audio_interrupted: {} });
+  stopAudio();
+  sendWs({ type: 'text', text: '' });
 };
 el('btn-vidu-send-text').onclick = async () => {
   const input = el('vidu-text-input');
@@ -1117,44 +1134,8 @@ el('vidu-text-input').onkeydown = e => {
 };
 el('btn-vidu-mic').onclick = async () => {
   viduMicOn = !viduMicOn;
-  for (const t of viduLocalStream?.getAudioTracks() || []) t.enabled = viduMicOn;
-  if (viduRtc?.muteLocalMic) viduRtc.muteLocalMic(!viduMicOn);
+  for (const t of micStream?.getAudioTracks() || []) t.enabled = viduMicOn;
   el('btn-vidu-mic').textContent = viduMicOn ? '🎙️ 麦克风开' : '🔇 麦克风关';
-};
-el('btn-vidu-cam').onclick = async () => {
-  viduCamOn = !viduCamOn;
-  if (viduCamOn) {
-    try {
-      const camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 360 } } });
-      el('vidu-local-video').srcObject = camStream;
-      el('vidu-local-pip').hidden = false;
-      if (viduLocalStream) {
-        for (const t of camStream.getVideoTracks()) viduLocalStream.addTrack(t);
-      } else {
-        viduLocalStream = camStream;
-      }
-      if (typeof viduRtc?.publishLocalVideoStream === 'function') {
-        await viduRtc.publishLocalVideoStream(true);
-      }
-      if (viduRtc?.muteLocalCamera) viduRtc.muteLocalCamera(false);
-    } catch (err) {
-      viduCamOn = false;
-      viduLog(`开启摄像头失败: ${err.message}`);
-    }
-  } else {
-    for (const t of viduLocalStream?.getVideoTracks() || []) {
-      t.stop();
-      viduLocalStream.removeTrack(t);
-    }
-    el('vidu-local-video').srcObject = null;
-    el('vidu-local-pip').hidden = true;
-    if (typeof viduRtc?.publishLocalVideoStream === 'function') {
-      await viduRtc.publishLocalVideoStream(false).catch(() => {});
-    }
-    if (viduRtc?.muteLocalCamera) viduRtc.muteLocalCamera(true);
-  }
-  el('btn-vidu-cam').textContent = viduCamOn ? '📷 摄像头开' : '🚫 摄像头关';
-  el('btn-vidu-cam').setAttribute('aria-pressed', String(viduCamOn));
 };
 
 // ==================== 4. 配置与密钥弹窗 ====================

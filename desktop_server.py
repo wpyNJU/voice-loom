@@ -328,14 +328,18 @@ def create_desktop_app() -> web.Application:
 
     # ---------- 桌面端静态页面 ----------
     async def serve_desktop_index(req):
-        return web.FileResponse(WEB_DIR / "desktop.html")
+        res = web.FileResponse(WEB_DIR / "desktop.html")
+        res.headers["Cache-Control"] = "no-store"
+        return res
 
     async def serve_web_asset(req):
         name = req.match_info["name"]
         target = (WEB_DIR / name).resolve()
         if not target.is_file() or WEB_DIR not in target.parents:
             raise web.HTTPNotFound()
-        return web.FileResponse(target)
+        res = web.FileResponse(target)
+        res.headers["Cache-Control"] = "no-store"
+        return res
 
     async def serve_pcm_worklet(req):
         return web.FileResponse(SERVER_CODE_DIR / "live-pcm.js")
@@ -755,6 +759,155 @@ def create_desktop_app() -> web.Application:
     async def desktop_being_stop(req):
         return web.json_response(await monitor.stop_being())
 
+    async def desktop_chat_stream(req):
+        """底部输入框直连 Being 后台 SSE 流（无需启动前台语音模型）。"""
+        token = get_being_token()
+        if not token:
+            return web.json_response({"error": "请先在右上角「配置与密钥」填写 Being Token"}, status=400)
+        body = await req.json()
+        text = str(body.get("message") or "").strip()
+        scene_id = str(body.get("scene_id") or "loom-desktop").strip()
+        if not text:
+            return web.json_response({"error": "消息不能为空"}, status=400)
+
+        # 写入本地对话记录，供主时间线和后续语音会话共享
+        with app["db"]:
+            app["db"].execute(
+                "INSERT INTO live_chat(role,text,at,provider) VALUES('user',?,?,'being')",
+                (text, time.time()),
+            )
+
+        monitor.active_state.update(
+            active=True,
+            stream_id="",
+            scene_id=scene_id,
+            status="thinking",
+            detail="Being 正在思考…",
+            partial_text="",
+            query=text[:300],
+            started_at=time.time(),
+            updated_at=time.time(),
+        )
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store"},
+        )
+        await resp.prepare(req)
+
+        async def send_sse(ev: str, data: dict):
+            await resp.write(f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+        pieces: list[str] = []
+        payload = {
+            "message": text,
+            "scene_id": scene_id,
+            "scene_meta": {"client": "loom-desktop/text", "scene_label": "桌面端文字"},
+        }
+        try:
+            async with app["http"].post(
+                app["base"] + "/api/chat/stream",
+                params={"token": token},
+                json=payload,
+                headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=240),
+            ) as upstream_res:
+                if upstream_res.status == 202:
+                    await send_sse("status", {"text": "Being 已受理，排队处理中…"})
+                    await send_sse("done", {"text": ""})
+                    await resp.write_eof()
+                    return resp
+                if upstream_res.status != 200 or "text/event-stream" not in (upstream_res.content_type or ""):
+                    err_txt = (await upstream_res.text())[:300]
+                    await send_sse("error", {"error": f"Being 返回 HTTP {upstream_res.status}: {err_txt}"})
+                    await resp.write_eof()
+                    return resp
+
+                ev_name = ""
+                data_lines: list[str] = []
+
+                async def flush():
+                    nonlocal ev_name, data_lines
+                    if not data_lines:
+                        ev_name = ""
+                        return
+                    raw = "\n".join(data_lines)
+                    etype = ev_name or "message"
+                    ev_name = ""
+                    data_lines = []
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        return
+                    if not isinstance(d, dict):
+                        return
+                    if etype in ("thinking", "reasoning"):
+                        monitor.active_state.update(status="thinking", detail="Being 正在思考…", updated_at=time.time())
+                        await send_sse("status", {"text": "Being 正在思考…"})
+                    elif etype == "tool_use":
+                        tname = d.get("name") or (d.get("tool") or {}).get("name") or "工具"
+                        monitor.active_state.update(status="tool", detail=f"Being 正在调用 {tname}…", updated_at=time.time())
+                        await send_sse("status", {"text": f"Being 正在调用 {tname}…"})
+                    elif etype == "content_block_delta":
+                        delta = d.get("delta") or {}
+                        chunk = delta.get("text") if isinstance(delta, dict) else None
+                        if isinstance(chunk, str) and chunk:
+                            pieces.append(chunk)
+                            full = "".join(pieces)
+                            monitor.active_state.update(
+                                status="streaming",
+                                detail="Being 正在回复…",
+                                partial_text=full[-2000:],
+                                updated_at=time.time(),
+                            )
+                            await send_sse("delta", {"text": chunk})
+                    elif etype == "error":
+                        err = d.get("error") or d
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        await send_sse("error", {"error": msg or "Being 返回错误"})
+
+                async for raw_line in upstream_res.content:
+                    line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                    if not line:
+                        await flush()
+                    elif line.startswith("event:"):
+                        ev_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip(" "))
+                await flush()
+
+            final_text = "".join(pieces).strip()
+            if final_text:
+                with app["db"]:
+                    app["db"].execute(
+                        "INSERT INTO live_chat(role,text,at,provider) VALUES('assistant',?,?,'being')",
+                        (final_text, time.time()),
+                    )
+                monitor._upsert_messages(
+                    [
+                        {
+                            "id": f"local-text-{int(time.time() * 1000)}",
+                            "at": time.time(),
+                            "scene_id": scene_id,
+                            "scene_meta": {"scene_label": "桌面端文字"},
+                            "role": "assistant",
+                            "content": final_text,
+                        }
+                    ],
+                    emit_ambient=False,
+                )
+            await send_sse("done", {"text": final_text})
+        except Exception as exc:
+            await send_sse("error", {"error": str(exc)})
+        finally:
+            monitor.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+        return resp
+
     # 注册桌面端路由
     app.router.add_get("/", serve_desktop_index)
     app.router.add_get("/web/{name}", serve_web_asset)
@@ -765,6 +918,7 @@ def create_desktop_app() -> web.Application:
     app.router.add_get("/local/desktop/feed", desktop_being_feed)
     app.router.add_post("/local/desktop/query", desktop_being_query)
     app.router.add_post("/local/desktop/stop", desktop_being_stop)
+    app.router.add_post("/local/desktop/chat/stream", desktop_chat_stream)
     app.router.add_get("/local/vidu/avatar", vidu_avatar)
     app.router.add_post("/local/vidu/avatar", vidu_avatar)
     app.router.add_post("/local/vidu/component/session", vidu_create_component_session)

@@ -721,6 +721,12 @@ async function endCall() {
   viduMicOn = true;
   el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
   sendWs({ type: 'voice', on: false });
+  const prev = socket;
+  socket = null;
+  if (prev) {
+    // 挂断后立即关闭语音 WebSocket，释放上游豆包/Gemini/Qwen 实时会话，停止计费
+    setTimeout(() => { try { prev.close(); } catch {} }, 150);
+  }
 
   el('voice-banner').hidden = true;
   el('vidu-stage').hidden = true;

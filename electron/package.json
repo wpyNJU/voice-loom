@@ -1,0 +1,17 @@
+{
+  "name": "loom-desktop",
+  "productName": "Loom Desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loom Desktop floating companion for macOS",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "package": "node package.js"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.7.0"
+  }
+}

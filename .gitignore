@@ -5,3 +5,8 @@ venv/
 __pycache__/
 *.pyc
 .DS_Store
+dist/
+electron/node_modules/
+electron-task-spec.md
+electron/*-progress.md
+electron/*-report.md

@@ -66,32 +66,82 @@ Copy-Item .env.example .env
 ## 接通第一次通话
 
 1. **连接自己的 Being。** 在 `.env` 中设置 `BEING_BASE_URL`（包含 Being 路径的服务地址）、`BEING_TOKEN` 和 `LOOM_ACCOUNT`。模板里的 `your-hearth-host/your-being` 是占位符。Token 也可以在页面右上角的「配置与密钥」中填写；含 token 的完整链接同样是凭证，不要分享。
-2. **选一个语音服务。** 按下表配置其中一行，重启 `desktop_server.py`，在「实时模型」中选对应项。不使用的服务可以留空。
-3. **试一次往返。** 点击「语音通话」，允许浏览器使用麦克风，说一句短问候。听到回复后，再让它查询一条你有权访问的历史记录；通过「全会话流」和回复内容分别检查语音连接与后台查询。
+2. **选一个实时语音模式。** 按下表配置其中一行，重启 `desktop_server.py`，在「实时模型」中选对应项。不使用的服务可以留空。
+3. **试一次往返。** 点击「语音通话」（或「视频通话」），允许使用麦克风，说一句短问候。听到回复后，再让它查询一条你有权访问的历史记录；通过「全会话流」和回复内容分别检查语音连接与后台查询。
 
-| 想用的功能 | 需要配置什么 |
-| --- | --- |
-| Gemini 4 Live | `GEMINI_API_KEY`，或 `credentials/gemini.key` |
-| Qwen3.8 Omni Flash | `ALIYUN_API_KEY`，或 `credentials/aliyun.key`；端点由 `QWEN_REALTIME_URL` 指定 |
-| 豆包 Seeduplex | 可用的兼容代理 `DOUBAO_REALTIME_URL` 及其接入凭据；模板中的代理地址不是可用服务 |
-| Vidu S3 数字人（可选） | 在语音服务之外配置 `VIDU_API_KEY`、对应区域的 `VIDU_HOST` 和形象图片；也可以从「配置与密钥」选择本地图，音色 `VIDU_VOICE` 可选 |
+| 实时语音模式 / 功能 | 说明 | 需要配置什么 |
+| --- | --- | --- |
+| Gemini 4 Live | 原生端到端多模态语音（默认） | `GEMINI_API_KEY`，或 `credentials/gemini.key` |
+| Qwen3.8 Omni Flash | 阿里云百炼实时全模态语音 | `ALIYUN_API_KEY`，或 `credentials/aliyun.key`；端点 `QWEN_REALTIME_URL` |
+| 豆包 Seeduplex | 豆包端到端实时语音 | 兼容代理 `DOUBAO_REALTIME_URL` 及对应接入凭据；模板地址仅为占位符 |
+| Boson Higgs | Boson Realtime 语音 | `BOSON_API_KEY`（或 `credentials/boson.key`），可选 `BOSON_REALTIME_URL` / `BOSON_REALTIME_MODEL` / `BOSON_VOICE` |
+| Grok Voice (xAI) | xAI Realtime 语音 | `XAI_API_KEY` / `GROK_API_KEY`（或 `credentials/xai.key`），可选 `GROK_REALTIME_URL` / `GROK_REALTIME_MODEL` / `GROK_VOICE` |
+| 标准级联管线（Cascade） | 豆包 VAD/ASR + 流式 LLM + 豆包 24 kHz TTS | `CASCADE_LLM_PROVIDER`（`dashscope` 或 `openrouter`）、`ALIYUN_API_KEY` + `DASHSCOPE_MODEL`（默认 `qwen4-35b-a3b`）或 `OPENROUTER_API_KEY` + `OPENROUTER_MODEL`、`DOUBAO_REALTIME_URL`、`DOUBAO_TTS_VOICE` |
+| Vidu S3 数字人（可选） | 实时数字人视频通话与虚拟摄像头画布 | 在语音服务之外配置 `VIDU_API_KEY`、`VIDU_HOST` 和形象图片（支持在「配置与密钥」上传本地图），`VIDU_VOICE` 可选 |
 
 完整变量见 [`.env.example`](.env.example)。通话使用外部服务，需有对应模型或产品的访问权限，可能产生费用。
 
 ## 通话时能看到什么
 
 - **会话与上下文：** 左侧可在「全会话流」「身份设定」「Being 历史」「完整上下文」之间切换，按关键词筛选。查某项工作的进度时看会话流；想知道语音助手拿到了哪些背景时看上下文。
-- **打断与停止：** 不想继续听当前回答时可以打断播报。如果要取消正在执行的后台工作，请明确说「停止后台任务」。停止听它说话和停止 Being 执行是两件事。
-- **数字人视频：** 选好实时模型和形象后，点击「视频通话 · Vidu」。语音模型生成回答，Vidu 组件接收音频、字幕和打断信号并渲染画面，浏览器通过阿里云 RTC 播放。只需要语音时，不必启用 Vidu。
+- **语音 / 视频热切换与虚拟摄像头：** 顶栏拆分为独立的「语音通话」与「视频通话」按钮，通话中可在纯语音与 Vidu S3 数字人画面间无缝切换；点击「虚拟摄像头画布」可弹出无边框 16:9 纯净数字人窗口供 OBS 等工具采集。
+- **打断与停止：** 不想继续听当前回答时可以随时中断播报或挂断通话；挂断语音通话仅结束前台音视频，**不会**误杀后台正在执行的 Being 任务。如需显式取消后台任务，请说「停止后台任务」、点击面板中的「停止 Being」或在悬浮胶囊右键菜单选择「停止后台 Being 执行」。
+
+## Electron 桌面悬浮窗设计（macOS）
+
+除了浏览器页面外，`electron/` 提供了一个原生桌面悬浮伴侣壳（无边框透明置顶），采用 **Obsidian Precision HUD（黑曜石精密光场）** 风格：深邃黑曜石磨砂玻璃、顶部 `1px` 光学折光棱线、去“框中框”与厚重药丸套叠，降低常驻桌面的视觉打扰。
+
+### 四种独立状态动效
+
+胶囊（`180×80`，含 `14px` 透明阴影缓冲）将前台语音与后台计算严格区分，避免后台静默执行被误认为正在语音输出：
+
+| 状态 | 视觉动效 | 文案 |
+| --- | --- | --- |
+| **无状态（待机）** | 静谧灰银小内核轻呼吸，无旋转、无扫描线 | `点击开始通话` |
+| **听用户说话中** | 翡翠青内核 + 双层声波扩散环 | `正在聆听` |
+| **说话中（前台输出）** | 5 条冰青精密音频频谱跃动 + 顶部冷光扫描线（仅前台语音/文字流输出时激活） | `说话中` |
+| **后台执行中** | 低调静默的暗靛蓝单弧缓旋，无跳动波形与扫描线；**即使挂断通话或尚未通话也持续展示** | `后台 · 思考中` / `后台 · 执行工具` / `后台 · 回复中` / `后台 · 恢复中` |
+
+### Hover 状态卡（独立短词 + 严格单显字幕）
+
+鼠标悬停胶囊时在其上方弹出 `344×172` 无框黑曜石悬浮卡：
+- **Being 状态（短词、独立）：** 仅来自后端真实 `monitor/active_state`（`空闲待机` / `思考中` / `执行工具中` / `回复中` / `恢复中` / `连接异常` / `后端离线`），不被本地语音态覆盖，不轮播假文案。
+- **字幕区（严格单显）：** 同一时刻只显示正在说话的那一个人（`py` 翡翠青竖光条 / `Being` 冰青竖光条），绝不同时显示双人字幕；当处于思考/工具阶段或模型未产出文本流时，明确显示「字幕降级 · 缺流」，不伪造字幕。
+
+### 交互与真实中断
+
+- **单击胶囊：** 空闲或仅后台执行时开始语音通话；前台通话/说话/接通中**首击零延迟立即挂断**（通过 `AbortController`、`callEpoch` 与重入幂等锁同步释放播放、麦克风轨、`AudioContext`、WebSocket 与 Vidu，不依赖可能 `disabled` 的按钮），挂断后保留 Being 后台任务继续运行并无缝展示后台态。
+- **双击胶囊：** 展开完整对话窗口（不会误重开语音）；完整窗口顶栏注入「收起悬浮」按钮，并支持快捷键 `Cmd/Ctrl+Shift+L`（展开）与 `Cmd/Ctrl+Shift+H`（收起）。
+- **拖动与右键：** 可自由拖动胶囊并持久化位置至 `state/electron/position.json`；右键菜单支持开始/挂断通话、显式「停止后台 Being 执行」、展开面板与重置位置。
+
+### 运行、测试与打包 Electron 壳
+
+需要 Node.js 20+（仅在运行或打包桌面悬浮窗时需要，纯浏览器模式无需 Node.js）：
+
+```sh
+cd electron
+npm install --registry=https://registry.npmmirror.com
+npm start          # 启动悬浮窗（若 8783 未运行会自动拉起 venv/bin/python desktop_server.py）
+npm test           # 运行状态机与字幕单显单元测试
+npm run package    # 打包 macOS .app 输出至 dist/（不签名不公证）
+```
+
+后端停止与流取消单元测试：
+
+```sh
+./venv/bin/python -m unittest electron/test/test_being_monitor_stop.py -v
+```
 
 ## 代码从哪里读
 
 | 入口 | 用途 |
 | --- | --- |
-| [`desktop_server.py`](desktop_server.py)、[`web/`](web/) | 本地 HTTP 服务、配置、浏览器界面与音视频控件 |
-| [`being_monitor.py`](being_monitor.py) | 增量获取 Being 历史，监听活动状态，提交查询并消费流式结果 |
-| [`server_code/gemini_live.py`](server_code/gemini_live.py)、[`realtime_peers.py`](server_code/realtime_peers.py) | 通话上下文、后台工具调用，以及 Gemini、Qwen、豆包三种实时协议的适配 |
-| [`vidu_bridge.py`](vidu_bridge.py) | 把模型输出的 24 kHz 单声道 PCM、字幕和打断事件转给 Vidu |
+| [`desktop_server.py`](desktop_server.py)、[`web/`](web/) | 本地 HTTP 服务、多模型配置、浏览器界面、语音/视频热切换与真实 `AbortController` 中断清理 |
+| [`being_monitor.py`](being_monitor.py) | 增量获取 Being 历史，监听全场景 `active_state`，统一追踪/取消 `query` 与 `chat/stream` 任务 |
+| [`server_code/gemini_live.py`](server_code/gemini_live.py)、[`realtime_peers.py`](server_code/realtime_peers.py) | 通话上下文、后台工具调用，以及 Gemini、Qwen、豆包、Boson、Grok 实时协议适配 |
+| [`server_code/cascade_peer.py`](server_code/cascade_peer.py) | 标准级联语音管线（豆包 VAD/ASR → DashScope / OpenRouter 流式 LLM → 豆包 24 kHz TTS） |
+| [`vidu_bridge.py`](vidu_bridge.py) | 把模型输出的 24 kHz 单声道 PCM、字幕和打断事件转给 Vidu S3 |
+| [`electron/`](electron/) | macOS 悬浮胶囊与 Hover HUD 桌面壳（`main.js`、`preload.js`、`state.js`、`capsule.*`、`hover.*`、`package.js`） |
 | [`server_code/server.py`](server_code/server.py) | 独立的移动网页服务入口，包含受信设备和 TLS 逻辑；启动本地桌面不用单独运行它 |
 
 ## 常见问题

@@ -73,6 +73,10 @@ def bootstrap_environment() -> None:
     key_map = {
         "GEMINI_API_KEY": "gemini.key",
         "ALIYUN_API_KEY": "aliyun.key",
+        "BOSON_API_KEY": "boson.key",
+        "XAI_API_KEY": "x.key",
+        "GROK_API_KEY": "xai.key",
+        "OPENROUTER_API_KEY": "openrouter.key",
         "LOOM_BRIDGE_KEY": "livebridge.key",
         "VIDU_API_KEY": "vidu.key",
     }
@@ -385,6 +389,21 @@ def create_desktop_app() -> web.Application:
                             "preview": mask_secret(live.qwenkey),
                             "source": "credentials/aliyun.key",
                         },
+                        "boson": {
+                            "configured": bool(live.bosonkey),
+                            "preview": mask_secret(live.bosonkey),
+                            "source": "credentials/boson.key / .env",
+                        },
+                        "grok": {
+                            "configured": bool(live.grokkey),
+                            "preview": mask_secret(live.grokkey),
+                            "source": "credentials/xai.key / .env",
+                        },
+                        "openrouter": {
+                            "configured": bool(live.openrouterkey),
+                            "preview": mask_secret(live.openrouterkey),
+                            "source": "credentials/openrouter.key / .env",
+                        },
                         "livebridge": {
                             "configured": bool(live.bridge),
                             "preview": mask_secret(live.bridge),
@@ -409,6 +428,20 @@ def create_desktop_app() -> web.Application:
                         "has_local_avatar": bool(find_local_avatar()),
                         "voice": get_config_value("VIDU_VOICE", ""),
                         "persona_limit": VIDU_PERSONA_LIMIT,
+                    },
+                    "boson": {
+                        "model": get_config_value("BOSON_REALTIME_MODEL", "higgs-realtime"),
+                        "voice": get_config_value("BOSON_VOICE", "default"),
+                    },
+                    "grok": {
+                        "model": get_config_value("GROK_REALTIME_MODEL", "grok-voice-latest"),
+                        "voice": get_config_value("GROK_VOICE", "Ara"),
+                    },
+                    "openrouter": {
+                        "provider": get_config_value("CASCADE_LLM_PROVIDER", "dashscope"),
+                        "dashscope_model": get_config_value("DASHSCOPE_MODEL", "qwen4-35b-a3b"),
+                        "model": get_config_value("OPENROUTER_MODEL", "qwen/qwen4-35b-a3b"),
+                        "base_url": get_config_value("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
                     },
                     "paths": {
                         "project_dir": str(BASE_DIR),
@@ -444,6 +477,11 @@ def create_desktop_app() -> web.Application:
             ("vidu_model", "VIDU_MODEL"),
             ("vidu_avatar_image", "VIDU_AVATAR_IMAGE"),
             ("vidu_voice", "VIDU_VOICE"),
+            ("boson_voice", "BOSON_VOICE"),
+            ("grok_voice", "GROK_VOICE"),
+            ("cascade_llm_provider", "CASCADE_LLM_PROVIDER"),
+            ("dashscope_model", "DASHSCOPE_MODEL"),
+            ("openrouter_model", "OPENROUTER_MODEL"),
             ("being_token", "BEING_TOKEN"),
         ]:
             if field in data and data[field] is not None:
@@ -467,6 +505,45 @@ def create_desktop_app() -> web.Application:
             live.qwenkey = val
             os.environ["ALIYUN_API_KEY"] = val
             (CREDENTIALS_DIR / "aliyun.key").write_text(val + "\n", encoding="utf-8")
+
+        if data.get("boson_api_key"):
+            val = str(data["boson_api_key"]).strip()
+            live.bosonkey = val
+            os.environ["BOSON_API_KEY"] = val
+            env_updates["BOSON_API_KEY"] = val
+            CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
+            boson_key_path = CREDENTIALS_DIR / "boson.key"
+            boson_key_path.write_text(val + "\n", encoding="utf-8")
+            try:
+                os.chmod(boson_key_path, 0o600)
+            except OSError:
+                pass
+
+        if data.get("grok_api_key"):
+            val = str(data["grok_api_key"]).strip()
+            live.grokkey = val
+            os.environ["XAI_API_KEY"] = val
+            env_updates["XAI_API_KEY"] = val
+            CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
+            xai_key_path = CREDENTIALS_DIR / "xai.key"
+            xai_key_path.write_text(val + "\n", encoding="utf-8")
+            try:
+                os.chmod(xai_key_path, 0o600)
+            except OSError:
+                pass
+
+        if data.get("openrouter_api_key"):
+            val = str(data["openrouter_api_key"]).strip()
+            live.openrouterkey = val
+            os.environ["OPENROUTER_API_KEY"] = val
+            env_updates["OPENROUTER_API_KEY"] = val
+            CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
+            or_key_path = CREDENTIALS_DIR / "openrouter.key"
+            or_key_path.write_text(val + "\n", encoding="utf-8")
+            try:
+                os.chmod(or_key_path, 0o600)
+            except OSError:
+                pass
 
         if env_updates:
             save_env_file(ENV_FILE, env_updates)
@@ -777,6 +854,8 @@ def create_desktop_app() -> web.Application:
                 (text, time.time()),
             )
 
+        chat_task = asyncio.current_task()
+        monitor.register_chat_task(chat_task)
         monitor.active_state.update(
             active=True,
             stream_id="",
@@ -788,6 +867,7 @@ def create_desktop_app() -> web.Application:
             started_at=time.time(),
             updated_at=time.time(),
         )
+        monitor.broadcast_status()
 
         resp = web.StreamResponse(
             status=200,
@@ -842,13 +922,21 @@ def create_desktop_app() -> web.Application:
                         return
                     if not isinstance(d, dict):
                         return
-                    if etype in ("thinking", "reasoning"):
+                    if etype == "meta" and d.get("stream_id"):
+                        monitor.active_state["stream_id"] = str(d["stream_id"])
+                    elif etype in ("thinking", "reasoning"):
                         monitor.active_state.update(status="thinking", detail="Being 正在思考…", updated_at=time.time())
+                        monitor.broadcast_status()
                         await send_sse("status", {"text": "Being 正在思考…"})
                     elif etype == "tool_use":
                         tname = d.get("name") or (d.get("tool") or {}).get("name") or "工具"
                         monitor.active_state.update(status="tool", detail=f"Being 正在调用 {tname}…", updated_at=time.time())
+                        monitor.broadcast_status()
                         await send_sse("status", {"text": f"Being 正在调用 {tname}…"})
+                    elif etype == "tool_result":
+                        monitor.active_state.update(status="thinking", detail="工具返回结果，Being 正在整理…", updated_at=time.time())
+                        monitor.broadcast_status()
+                        await send_sse("status", {"text": "Being 正在整理工具结果…"})
                     elif etype == "content_block_delta":
                         delta = d.get("delta") or {}
                         chunk = delta.get("text") if isinstance(delta, dict) else None
@@ -861,6 +949,7 @@ def create_desktop_app() -> web.Application:
                                 partial_text=full[-2000:],
                                 updated_at=time.time(),
                             )
+                            monitor.broadcast_status()
                             await send_sse("delta", {"text": chunk})
                     elif etype == "error":
                         err = d.get("error") or d
@@ -898,10 +987,22 @@ def create_desktop_app() -> web.Application:
                     emit_ambient=False,
                 )
             await send_sse("done", {"text": final_text})
+        except asyncio.CancelledError:
+            try:
+                await send_sse("error", {"error": "已中断"})
+            except Exception:
+                pass
+            raise
         except Exception as exc:
-            await send_sse("error", {"error": str(exc)})
+            try:
+                await send_sse("error", {"error": str(exc)})
+            except Exception:
+                pass
         finally:
-            monitor.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
+            monitor.unregister_chat_task(chat_task)
+            if not getattr(monitor, "_stopping", False):
+                monitor.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
+                monitor.broadcast_status()
             try:
                 await resp.write_eof()
             except Exception:

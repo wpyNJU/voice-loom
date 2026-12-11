@@ -4,6 +4,9 @@ const MODEL_LABELS = {
   gemini: 'Gemini 4 Live',
   qwen: 'Qwen3.8 Omni Flash',
   doubao: '豆包 Seeduplex',
+  boson: 'Boson Higgs',
+  grok: 'Grok Voice',
+  cascade: '标准管线 (百炼 Qwen4 + 豆包)',
   being: 'Being (后台直连)',
 };
 
@@ -77,9 +80,27 @@ let nextPlay = 0;
 let pendingAck = null;
 let voiceAudioSeen = false;
 let stoppingVoice = false;
+let callEpoch = 0;
+let callInFlight = false;
+let callAbortController = null;
+let chatAbortController = null;
+let chatStreaming = false;
 let voiceStartAt = 0;
 let voiceTimerId = null;
 const audioSources = new Set();
+
+function notifyRuntimeState() {
+  window.dispatchEvent(
+    new CustomEvent('loom:runtime-state', {
+      detail: {
+        voiceActive,
+        viduActive,
+        callInFlight: Boolean(callInFlight || connecting),
+        chatStreaming,
+      },
+    })
+  );
+}
 
 // 上下文与状态缓存
 let ctxData = null;
@@ -284,8 +305,14 @@ function renderFeedTab(data, query) {
     }
   };
   liveCard.querySelector('#btn-stop-being').onclick = async () => {
-    await apiJson('/local/desktop/stop', { method: 'POST' });
-    setStatus('已请求停止后台 Being');
+    if (chatAbortController) {
+      chatAbortController.abort();
+      chatAbortController = null;
+    }
+    chatStreaming = false;
+    notifyRuntimeState();
+    const stopRes = await apiJson('/local/desktop/stop', { method: 'POST' });
+    setStatus(stopRes?.ok === false ? `停止 Being 失败：${stopRes.error || '未知错误'}` : '已请求停止后台 Being', stopRes?.ok !== false);
     setTimeout(loadContext, 500);
   };
 
@@ -567,33 +594,52 @@ function playPcm(d) {
   };
 }
 
-async function connectLive() {
+async function connectLive(signal = callAbortController?.signal) {
+  if (signal?.aborted) throw new DOMException('已中断连接', 'AbortError');
   if (connecting) return connecting;
   if (socket?.readyState === WebSocket.OPEN) return;
   connecting = (async () => {
+    notifyRuntimeState();
     setStatus(`正在连接 ${MODEL_LABELS[selectedProvider]}…`);
     const boot = await apiJson('/local/live/share', {
       method: 'POST',
       body: JSON.stringify({ action: 'connect', provider: selectedProvider }),
+      signal,
     });
+    if (signal?.aborted) throw new DOMException('已中断连接', 'AbortError');
     if (boot.chat) renderChat(boot.chat);
 
     await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('已中断连接', 'AbortError'));
+        return;
+      }
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       const ws = (socket = new WebSocket(`${proto}${location.host}/live/socket?ticket=${encodeURIComponent(boot.ticket)}`));
       let ready = false;
       let reason = '';
+      let aborted = false;
       const timer = setTimeout(() => {
         reason = `${MODEL_LABELS[selectedProvider]} 连接超时`;
         ws.close();
       }, 45000);
+      const onAbort = () => {
+        aborted = true;
+        reason = '已中断连接';
+        clearTimeout(timer);
+        if (socket === ws) socket = null;
+        try { ws.close(); } catch {}
+        reject(new DOMException('已中断连接', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       ws.onmessage = evt => {
-        if (socket !== ws) return;
+        if (socket !== ws || aborted) return;
         const d = JSON.parse(evt.data);
         if (d.type === 'ready') {
           ready = true;
           clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
           if (voiceActive) sendWs({ type: 'voice', on: true });
           setStatus(voiceActive ? `${MODEL_LABELS[selectedProvider]} 语音通话中` : `${MODEL_LABELS[selectedProvider]} 已连接`, true);
           resolve();
@@ -660,6 +706,8 @@ async function connectLive() {
       ws.onerror = () => { reason = reason || '实时连接失败'; };
       ws.onclose = () => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (aborted) return;
         if (socket !== ws) return;
         socket = null;
         stopAudio();
@@ -669,7 +717,7 @@ async function connectLive() {
         if (!ready) reject(new Error(reason || '连接失败'));
         if (voiceActive && !stoppingVoice) {
           setTimeout(() => {
-            if (voiceActive && !socket) connectLive().catch(e => setStatus(e.message, false));
+            if (voiceActive && !socket && !stoppingVoice) connectLive().catch(e => setStatus(e.message, false));
           }, 1800);
         }
       };
@@ -679,35 +727,42 @@ async function connectLive() {
     return await connecting;
   } finally {
     connecting = null;
+    notifyRuntimeState();
   }
 }
 
 function updateCallButtons() {
-  const callBtn = el('btn-call');
-  const toggleBtn = el('btn-toggle-avatar');
+  const voiceBtn = el('btn-voice');
+  const videoBtn = el('btn-video');
   if (!voiceActive) {
-    callBtn.setAttribute('aria-pressed', 'false');
-    callBtn.querySelector('.icon').textContent = '📹';
-    callBtn.querySelector('.label').textContent = '开始通话';
-    toggleBtn.hidden = true;
+    voiceBtn.setAttribute('aria-pressed', 'false');
+    voiceBtn.querySelector('.label').textContent = '语音通话';
+    videoBtn.setAttribute('aria-pressed', 'false');
+    videoBtn.querySelector('.label').textContent = '视频通话';
     return;
   }
-  callBtn.setAttribute('aria-pressed', 'true');
-  callBtn.querySelector('.icon').textContent = '📞';
-  callBtn.querySelector('.label').textContent = '挂断通话';
-  toggleBtn.hidden = false;
   if (viduActive) {
-    toggleBtn.querySelector('.icon').textContent = '🎙️';
-    toggleBtn.querySelector('.label').textContent = '关画面 · 切纯语音';
+    voiceBtn.setAttribute('aria-pressed', 'false');
+    voiceBtn.querySelector('.label').textContent = '切纯语音';
+    videoBtn.setAttribute('aria-pressed', 'true');
+    videoBtn.querySelector('.label').textContent = '挂断视频';
   } else {
-    toggleBtn.querySelector('.icon').textContent = '📹';
-    toggleBtn.querySelector('.label').textContent = '开数字人画面';
+    voiceBtn.setAttribute('aria-pressed', 'true');
+    voiceBtn.querySelector('.label').textContent = '挂断语音';
+    videoBtn.setAttribute('aria-pressed', 'false');
+    videoBtn.querySelector('.label').textContent = '切视频通话';
   }
 }
 
-async function endCall() {
+async function endCall(opts = {}) {
+  const interrupted = Boolean(opts && opts.interrupted);
+  callEpoch += 1;
+  callInFlight = false;
+  if (callAbortController) {
+    callAbortController.abort();
+    callAbortController = null;
+  }
   stoppingVoice = true;
-  if (viduActive) await detachViduLayer();
   voiceActive = false;
   stopAudio();
   clearInterval(voiceTimerId);
@@ -716,38 +771,88 @@ async function endCall() {
   micSource?.disconnect();
   muteGain?.disconnect();
   for (const t of micStream?.getTracks() || []) t.stop();
+  for (const t of viduLocalStream?.getTracks() || []) t.stop();
+  viduLocalStream = null;
   if (audioCtx) await audioCtx.close().catch(() => {});
   audioCtx = micStream = pcmNode = micSource = muteGain = null;
   viduMicOn = true;
   el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
-  sendWs({ type: 'voice', on: false });
   const prev = socket;
   socket = null;
   if (prev) {
-    // 挂断后立即关闭语音 WebSocket，释放上游豆包/Gemini/Qwen 实时会话，停止计费
-    setTimeout(() => { try { prev.close(); } catch {} }, 150);
+    if (!interrupted && prev.readyState === WebSocket.OPEN) {
+      try { prev.send(JSON.stringify({ type: 'voice', on: false })); } catch {}
+      setTimeout(() => { try { prev.close(); } catch {} }, 60);
+    } else {
+      try { prev.close(); } catch {}
+    }
+  }
+  if (viduActive || viduLiveId) {
+    await detachViduLayer().catch(() => {});
   }
 
+  document.getElementById('user-stream')?.remove();
+  el('stream').hidden = true;
+  el('stream').textContent = '';
   el('voice-banner').hidden = true;
   el('vidu-stage').hidden = true;
+  if (interrupted) {
+    el('btn-voice').disabled = false;
+    el('btn-video').disabled = false;
+  }
   updateCallButtons();
   stoppingVoice = false;
-  setStatus('通话已结束');
+  notifyRuntimeState();
+  setStatus(interrupted ? '已中断，回到空闲' : '通话已结束');
 }
 
-async function startCall() {
+async function startCall(withVideo = false) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('当前浏览器无法访问麦克风');
   }
+  const myEpoch = ++callEpoch;
+  callInFlight = true;
+  callAbortController = new AbortController();
+  const signal = callAbortController.signal;
+  notifyRuntimeState();
+
+  const cleanupAttempt = async () => {
+    pcmNode?.disconnect();
+    micSource?.disconnect();
+    muteGain?.disconnect();
+    for (const t of micStream?.getTracks() || []) t.stop();
+    if (audioCtx) await audioCtx.close().catch(() => {});
+    audioCtx = micStream = pcmNode = micSource = muteGain = null;
+  };
+  const isStale = () => myEpoch !== callEpoch || signal.aborted;
+
   viduMicOn = true;
   el('btn-vidu-mic').textContent = '🎙️ 麦克风开';
-  audioCtx = new AudioContext();
-  await audioCtx.resume();
-  await applyAudioSink(audioCtx);
-  micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints());
-  await audioCtx.audioWorklet.addModule('/live-pcm.js');
-  await connectLive();
-  voiceActive = true;
+  try {
+    audioCtx = new AudioContext();
+    await audioCtx.resume();
+    if (isStale()) { await cleanupAttempt(); return; }
+    await applyAudioSink(audioCtx);
+    if (isStale()) { await cleanupAttempt(); return; }
+    micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints());
+    if (isStale()) { await cleanupAttempt(); return; }
+    await audioCtx.audioWorklet.addModule('/live-pcm.js');
+    if (isStale()) { await cleanupAttempt(); return; }
+    await connectLive(signal);
+    if (isStale()) { await cleanupAttempt(); return; }
+    voiceActive = true;
+  } catch (err) {
+    if (err?.name === 'AbortError' || isStale()) {
+      await cleanupAttempt();
+      return;
+    }
+    throw err;
+  } finally {
+    if (myEpoch === callEpoch) {
+      callInFlight = false;
+    }
+    notifyRuntimeState();
+  }
 
   micSource = audioCtx.createMediaStreamSource(micStream);
   pcmNode = new AudioWorkletNode(audioCtx, 'loom-pcm');
@@ -774,16 +879,20 @@ async function startCall() {
     el('voice-timer').textContent = t;
     el('vidu-timer').textContent = t;
   }, 1000);
+  if (isStale()) return;
 
-  // 默认直接开启 Vidu 数字人视频模式；若未配置 Vidu Key 或启动失败则自动降级为纯语音模式
-  const cfg = await apiJson('/local/desktop/config').catch(() => null);
-  viduConfig = cfg;
-  if (cfg?.keys?.vidu?.configured && (cfg.vidu.avatar_image || cfg.vidu.has_local_avatar)) {
-    try {
-      await attachViduLayer(cfg);
-      return;
-    } catch (err) {
-      setStatus(`Vidu 启动失败（已自动降级为纯语音）：${err.message}`, true);
+  if (withVideo) {
+    const cfg = await apiJson('/local/desktop/config');
+    viduConfig = cfg;
+    if (!cfg?.keys?.vidu?.configured || (!cfg.vidu.avatar_image && !cfg.vidu.has_local_avatar)) {
+      openConfigModal('请先填写以 vda_ 开头的 Vidu API Key，再开启视频通话。');
+    } else {
+      try {
+        await attachViduLayer(cfg);
+        return;
+      } catch (err) {
+        setStatus(`Vidu 启动失败（已自动降级为纯语音）：${err.message}`, true);
+      }
     }
   }
   el('vidu-stage').hidden = true;
@@ -793,42 +902,57 @@ async function startCall() {
   setStatus(`${MODEL_LABELS[selectedProvider]} 纯语音通话中`, true);
 }
 
-el('btn-call').onclick = async () => {
-  const btn = el('btn-call');
-  btn.disabled = true;
-  try {
-    if (voiceActive) await endCall();
-    else await startCall();
-  } catch (err) {
-    await endCall();
-    setStatus(`通话启动失败：${err.message}`, false);
-  } finally {
-    btn.disabled = false;
+async function switchToVideo() {
+  const cfg = await apiJson('/local/desktop/config');
+  if (!cfg.keys.vidu.configured || (!cfg.vidu.avatar_image && !cfg.vidu.has_local_avatar)) {
+    openConfigModal('请先填写以 vda_ 开头的 Vidu API Key，再开启数字人画面。');
+    return;
   }
-};
-el('btn-voice-end').onclick = () => endCall();
-el('btn-toggle-avatar').onclick = async () => {
-  if (!voiceActive) return;
-  const btn = el('btn-toggle-avatar');
+  await attachViduLayer(cfg);
+}
+
+el('btn-voice').onclick = async () => {
+  const btn = el('btn-voice');
   btn.disabled = true;
   try {
-    if (viduActive) {
+    if (!voiceActive) {
+      await startCall(false);
+    } else if (viduActive) {
+      // 视频通话中点「切纯语音」：停 Vidu 计费，不断语音
       await detachViduLayer();
     } else {
-      const cfg = await apiJson('/local/desktop/config');
-      if (!cfg.keys.vidu.configured || (!cfg.vidu.avatar_image && !cfg.vidu.has_local_avatar)) {
-        openConfigModal('请先填写以 vda_ 开头的 Vidu API Key，再开启数字人画面。');
-        return;
-      }
-      await attachViduLayer(cfg);
+      await endCall();
     }
   } catch (err) {
-    setStatus(`切换画面失败：${err.message}`);
+    await endCall();
+    setStatus(`语音通话启动失败：${err.message}`, false);
   } finally {
     btn.disabled = false;
   }
 };
-el('btn-voice-to-vidu').onclick = () => el('btn-toggle-avatar').click();
+
+el('btn-video').onclick = async () => {
+  const btn = el('btn-video');
+  btn.disabled = true;
+  try {
+    if (!voiceActive) {
+      await startCall(true);
+    } else if (!viduActive) {
+      // 纯语音通话中点「切视频通话」：无缝挂载 Vidu 画面
+      await switchToVideo();
+    } else {
+      await endCall();
+    }
+  } catch (err) {
+    if (!voiceActive) await endCall();
+    setStatus(`视频通话启动失败：${err.message}`, false);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+el('btn-voice-end').onclick = () => endCall();
+el('btn-voice-to-vidu').onclick = () => el('btn-video').click();
 
 el('provider-select').onchange = async () => {
   selectedProvider = el('provider-select').value;
@@ -875,11 +999,19 @@ el('composer').onsubmit = async e => {
   el('timeline').scrollTop = el('timeline').scrollHeight;
   setStatus('已直连发送给 Being，思考中…');
 
+  if (chatAbortController) {
+    chatAbortController.abort();
+  }
+  const ac = (chatAbortController = new AbortController());
+  chatStreaming = true;
+  notifyRuntimeState();
+
   try {
     const res = await fetch('/local/desktop/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: text }),
+      signal: ac.signal,
     });
     if (!res.ok) {
       const errObj = await res.json().catch(() => ({}));
@@ -889,6 +1021,7 @@ el('composer').onsubmit = async e => {
     const decoder = new TextDecoder();
     let buf = '';
     while (true) {
+      if (ac.signal.aborted) throw new DOMException('已中断回复', 'AbortError');
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
@@ -921,9 +1054,16 @@ el('composer').onsubmit = async e => {
   } catch (err) {
     st.hidden = true;
     st.textContent = '';
-    setStatus(`发送失败：${err.message}`);
+    if (err?.name === 'AbortError') {
+      setStatus('已中断当前回复');
+    } else {
+      setStatus(`发送失败：${err.message}`);
+    }
   } finally {
+    if (chatAbortController === ac) chatAbortController = null;
+    chatStreaming = false;
     el('btn-send').disabled = false;
+    notifyRuntimeState();
   }
 };
 
@@ -1116,7 +1256,7 @@ async function detachViduLayer() {
 
 el('btn-vidu-hangup').onclick = endCall;
 el('btn-vidu-hangup-top').onclick = endCall;
-el('btn-vidu-cam').onclick = () => el('btn-toggle-avatar').click();
+el('btn-vidu-cam').onclick = () => el('btn-voice').click();
 el('btn-vidu-log-toggle').onclick = () => {
   el('vidu-log-drawer').hidden = !el('vidu-log-drawer').hidden;
 };
@@ -1212,19 +1352,31 @@ async function openConfigModal(notice = '') {
     const labels = {
       gemini: 'Gemini Key',
       aliyun: 'Aliyun / Qwen Key',
+      boson: 'Boson Higgs Key',
+      grok: 'Grok / xAI Key',
+      openrouter: 'OpenRouter Key',
       livebridge: 'LiveBridge Key',
       vidu: 'Vidu API Key',
       being_token: 'Being Token',
     };
     for (const [k, label] of Object.entries(labels)) {
       const info = cfg.keys[k];
+      if (!info) continue;
       const div = document.createElement('div');
       div.className = 'key-chip';
       div.innerHTML = `<span>${label}</span><span class="${info.configured ? 'ok' : 'miss'}">${info.configured ? info.preview : '未配置'}</span>`;
       grid.append(div);
     }
     el('cfg-vidu-key').value = '';
+    el('cfg-boson-key').value = '';
+    el('cfg-grok-key').value = '';
+    el('cfg-openrouter-key').value = '';
     el('cfg-being-token').value = '';
+    el('cfg-boson-voice').value = cfg.boson?.voice || 'default';
+    el('cfg-grok-voice').value = cfg.grok?.voice || 'Ara';
+    el('cfg-cascade-provider').value = cfg.openrouter?.provider || 'dashscope';
+    el('cfg-dashscope-model').value = cfg.openrouter?.dashscope_model || 'qwen4-35b-a3b';
+    el('cfg-openrouter-model').value = cfg.openrouter?.model || 'qwen/qwen4-35b-a3b';
     el('cfg-vidu-host').value = cfg.vidu.host || 'https://api.vidu.cn';
     el('cfg-vidu-model').value = cfg.vidu.model || 'vidu-s3';
     el('cfg-vidu-image').value = cfg.vidu.avatar_image || '';
@@ -1292,6 +1444,14 @@ el('config-form').onsubmit = async e => {
         vidu_model: el('cfg-vidu-model').value.trim() || 'vidu-s3',
         vidu_avatar_image: el('cfg-vidu-image').value.trim(),
         vidu_voice: el('cfg-vidu-voice').value.trim(),
+        boson_api_key: el('cfg-boson-key').value.trim(),
+        boson_voice: el('cfg-boson-voice').value.trim(),
+        grok_api_key: el('cfg-grok-key').value.trim(),
+        grok_voice: el('cfg-grok-voice').value,
+        cascade_llm_provider: el('cfg-cascade-provider').value,
+        dashscope_model: el('cfg-dashscope-model').value.trim(),
+        openrouter_api_key: el('cfg-openrouter-key').value.trim(),
+        openrouter_model: el('cfg-openrouter-model').value.trim(),
         being_token: el('cfg-being-token').value.trim(),
       }),
     });
@@ -1312,3 +1472,52 @@ loadContext().then(() => {
 setInterval(() => {
   if (!document.hidden && !viduActive) loadContext();
 }, 8000);
+
+window.__loomDesktopControl = {
+  getState: () => ({
+    voiceActive,
+    viduActive,
+    callInFlight: Boolean(callInFlight || connecting),
+    chatStreaming,
+  }),
+  startVoice: () => {
+    if (voiceActive || viduActive || callInFlight || connecting) {
+      return { ok: false, reason: 'already-active' };
+    }
+    const btn = el('btn-voice');
+    if (!btn) return { ok: false, error: 'missing-btn-voice' };
+    btn.disabled = false;
+    btn.click();
+    return { ok: true, action: 'start' };
+  },
+  interruptAll: async () => {
+    const hadChat = Boolean(chatAbortController || chatStreaming);
+    const hadVoiceOrConnect = Boolean(voiceActive || viduActive || callInFlight || connecting);
+    if (chatAbortController) {
+      chatAbortController.abort();
+      chatAbortController = null;
+    }
+    chatStreaming = false;
+    el('stream').hidden = true;
+    el('stream').textContent = '';
+    document.getElementById('user-stream')?.remove();
+    el('btn-send').disabled = false;
+    el('btn-voice').disabled = false;
+    el('btn-video').disabled = false;
+    if (hadVoiceOrConnect) {
+      await endCall({ interrupted: true });
+    } else {
+      callEpoch += 1;
+      callInFlight = false;
+      if (callAbortController) {
+        callAbortController.abort();
+        callAbortController = null;
+      }
+      stopAudio();
+      notifyRuntimeState();
+    }
+    return { ok: true, hadChat, hadVoiceOrConnect };
+  },
+};
+
+notifyRuntimeState();

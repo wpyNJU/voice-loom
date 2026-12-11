@@ -25,15 +25,18 @@
             <option value="gemini">Gemini 4 Live</option>
             <option value="qwen">Qwen3.8 Omni Flash</option>
             <option value="doubao">豆包 Seeduplex</option>
+            <option value="boson">Boson Higgs</option>
+            <option value="grok">Grok Voice</option>
+            <option value="cascade">标准管线 · 百炼 Qwen4 + 豆包</option>
           </select>
         </label>
 
-        <button id="btn-call" class="btn btn-vidu" type="button" aria-pressed="false">
-          <span class="icon">📹</span><span class="label">开始通话</span>
+        <button id="btn-voice" class="btn btn-call" type="button" aria-pressed="false">
+          <span class="icon">📞</span><span class="label">语音通话</span>
         </button>
 
-        <button id="btn-toggle-avatar" class="btn btn-ghost" type="button" hidden>
-          <span class="icon">🎙️</span><span class="label">切纯语音</span>
+        <button id="btn-video" class="btn btn-vidu" type="button" aria-pressed="false">
+          <span class="icon">📹</span><span class="label">视频通话</span>
         </button>
 
         <button id="btn-vcam-window" class="btn btn-ghost" type="button" title="弹出无边框 16:9 纯净数字人画布，供 OBS 虚拟摄像头采集">
@@ -225,6 +228,61 @@
           <input id="cfg-vidu-voice" type="text" placeholder="可选" />
         </label>
 
+        <div class="section-title">Boson AI Higgs Realtime 语音模型配置</div>
+        <div class="field-row">
+          <label class="field">
+            <span>Boson API Key（<code>BOSON_API_KEY</code>）</span>
+            <input id="cfg-boson-key" type="password" placeholder="留空表示保持当前密钥不变" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Boson 音色（可选，如 default / mary / voice_xxx）</span>
+            <input id="cfg-boson-voice" type="text" placeholder="default" />
+          </label>
+        </div>
+
+        <div class="section-title">xAI Grok Voice 语音模型配置</div>
+        <div class="field-row">
+          <label class="field">
+            <span>xAI API Key（<code>credentials/x.key</code>）</span>
+            <input id="cfg-grok-key" type="password" placeholder="留空表示保持当前密钥不变" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Grok 音色</span>
+            <select id="cfg-grok-voice">
+              <option value="Ara">Ara（温暖女声）</option>
+              <option value="Eve">Eve（活泼女声）</option>
+              <option value="Leo">Leo（沉稳男声）</option>
+              <option value="Rex">Rex（清晰男声）</option>
+              <option value="Sal">Sal（中性自然）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="section-title">标准管线配置（豆包 VAD+ASR → 百炼/OpenRouter LLM → 豆包 TTS）</div>
+        <div class="field-row">
+          <label class="field">
+            <span>LLM 通道</span>
+            <select id="cfg-cascade-provider">
+              <option value="dashscope">阿里云百炼直连（0.4s 极速，复用 aliyun.key）</option>
+              <option value="openrouter">OpenRouter（支持多模型）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>百炼模型 ID</span>
+            <input id="cfg-dashscope-model" type="text" placeholder="qwen4-35b-a3b" />
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>OpenRouter API Key（<code>credentials/openrouter.key</code>）</span>
+            <input id="cfg-openrouter-key" type="password" placeholder="留空表示保持当前密钥不变" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>OpenRouter 模型 ID</span>
+            <input id="cfg-openrouter-model" type="text" placeholder="qwen/qwen4-35b-a3b" />
+          </label>
+        </div>
+
         <div class="section-title">Being 连接（全场景实时监视与后台查询）</div>
         <label class="field">
           <span>Being Token（支持直接粘贴整条 Loom 链接）</span>
@@ -259,6 +317,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/web/desktop.js?v=20261209d"></script>
+  <script type="module" src="/web/desktop.js?v=20261210e"></script>
 </body>
 </html>

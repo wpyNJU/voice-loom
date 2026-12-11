@@ -18,6 +18,14 @@ from typing import Callable
 import aiohttp
 
 
+def _safe_error_text(exc: Exception) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    if "token=" in msg:
+        import re
+        msg = re.sub(r"token=[^&\s'\"]+", "token=[REDACTED]", msg)
+    return msg[:200]
+
+
 def _parse_ts(value) -> float:
     if isinstance(value, (int, float)):
         return value / 1000.0 if value > 100_000_000_000 else float(value)
@@ -99,6 +107,9 @@ class BeingMonitor:
         self.last_error = ""
         self._poll_task: asyncio.Task | None = None
         self._query_task: asyncio.Task | None = None
+        self._query_tasks: set[asyncio.Task] = set()
+        self._chat_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         self._stop = False
         self._seen_keys: set[str] = {
             r[0] for r in self.db.execute("SELECT k FROM being_feed ORDER BY at DESC LIMIT 400")
@@ -107,6 +118,7 @@ class BeingMonitor:
         self._active_stream_id: str = ""
         self._active_accumulated: str = ""
         self._active_pushed_len: int = 0
+        self.last_interrupt: dict | None = None
 
     def _emit_stream_delta(self, full_text: str, *, scene_id: str = "", force: bool = False) -> None:
         """将 Being 正在实时输出的新增正文增量广播给语音模型，保证语音模型实时“看得见”。"""
@@ -146,6 +158,21 @@ class BeingMonitor:
             except asyncio.QueueFull:
                 pass
 
+    def register_chat_task(self, task: asyncio.Task | None) -> None:
+        if task is not None:
+            self._chat_tasks.add(task)
+            task.add_done_callback(self._chat_tasks.discard)
+
+    def unregister_chat_task(self, task: asyncio.Task | None) -> None:
+        if task is not None:
+            self._chat_tasks.discard(task)
+
+    def _has_local_active_task(self) -> bool:
+        return any(not t.done() for t in self._query_tasks) or any(not t.done() for t in self._chat_tasks)
+
+    def broadcast_status(self) -> None:
+        self._broadcast({"type": "being_status", "status": self.status()})
+
     # -------------------- 生命周期 --------------------
 
     async def lifecycle(self, app):
@@ -153,13 +180,11 @@ class BeingMonitor:
         self._poll_task = asyncio.create_task(self._poll_loop())
         yield
         self._stop = True
-        for t in (self._poll_task, self._query_task):
-            if t and not t.done():
-                t.cancel()
-        await asyncio.gather(
-            *(t for t in (self._poll_task, self._query_task) if t),
-            return_exceptions=True,
-        )
+        tasks = [t for t in (self._poll_task, *self._query_tasks, *self._chat_tasks) if t and not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # -------------------- 读取接口 --------------------
 
@@ -175,6 +200,7 @@ class BeingMonitor:
             "updated_at": self.active_state["updated_at"],
             "last_poll_at": self.last_poll_at,
             "last_error": self.last_error,
+            "last_interrupt": self.last_interrupt,
         }
 
     def feed(self, *, scene: str = "", limit: int = 80) -> dict:
@@ -300,7 +326,7 @@ class BeingMonitor:
                         self.last_error = "Being Token 无效（HTTP 403）"
 
                 # 2. 如果当前不是本地直接发起的 SSE 查询，则探测 Being /api/stream/active（捕获其他场景或子代理回调流）
-                if not (self._query_task and not self._query_task.done()):
+                if not self._has_local_active_task():
                     async with http.get(
                         f"{self.base_url}/api/stream/active",
                         params={"token": token, "after": self._active_stream_cursor},
@@ -354,11 +380,18 @@ class BeingMonitor:
                                         txt = (ed.get("delta") or {}).get("text", "")
                                         if txt:
                                             pieces.append(txt)
+                                            self.active_state["status"] = "streaming"
+                                    elif et in ("thinking", "reasoning"):
+                                        self.active_state["status"] = "thinking"
+                                        self.active_state["detail"] = "Being 正在深度思考…"
                                     elif et == "tool_use":
                                         tname = ed.get("name") or (ed.get("tool") or {}).get("name") or ""
                                         self.active_state["detail"] = f"调用工具 {tname}".strip()
                                         self.active_state["status"] = "tool"
                                         self._broadcast({"type": "being_progress", "detail": f"Being 正在调用 {tname or '工具'}"})
+                                    elif et == "tool_result":
+                                        self.active_state["status"] = "thinking"
+                                        self.active_state["detail"] = "工具返回结果，Being 正在整理…"
                                 if pieces:
                                     self._active_accumulated += "".join(pieces)
                                     self._emit_stream_delta(self._active_accumulated, scene_id=scene_id, force=False)
@@ -397,7 +430,7 @@ class BeingMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.last_error = str(exc)
+                self.last_error = _safe_error_text(exc)
 
             await asyncio.sleep(2.0)
 
@@ -432,6 +465,8 @@ class BeingMonitor:
 
         task = asyncio.create_task(self._run_sse_query(token, q, scene_id=scene_id, source=source))
         self._query_task = task
+        self._query_tasks.add(task)
+        task.add_done_callback(self._query_tasks.discard)
         return {"accepted": True, "query": q, "scene_id": scene_id}
 
     async def _run_sse_query(self, token: str, query: str, *, scene_id: str, source: str) -> None:
@@ -557,8 +592,9 @@ class BeingMonitor:
                     }
                 )
         except asyncio.CancelledError:
-            self.active_state.update(active=False, status="idle", detail="已停止", partial_text="", updated_at=time.time())
-            self._broadcast({"type": "being_status", "status": self.status()})
+            if not self._stopping:
+                self.active_state.update(active=False, status="idle", detail="已停止", partial_text="", updated_at=time.time())
+                self._broadcast({"type": "being_status", "status": self.status()})
             raise
         except Exception as exc:
             self.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
@@ -567,19 +603,213 @@ class BeingMonitor:
 
     async def stop_being(self) -> dict:
         token = self.token_getter().strip()
-        if self._query_task and not self._query_task.done():
-            self._query_task.cancel()
-        if not token:
-            return {"ok": True, "stopped": False, "note": "未配置 Being Token"}
+        was_active = bool(self.active_state.get("active"))
+        stream_id = str(self.active_state.get("stream_id") or self._active_stream_id or "").strip()
+        local_tasks = [t for t in (*self._query_tasks, *self._chat_tasks) if t and not t.done()]
+        self._stopping = True
         try:
-            async with self.app["http"].post(
-                f"{self.base_url}/api/stop",
-                params={"token": token},
-                json={},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as res:
-                self.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
-                self._broadcast({"type": "being_status", "status": self.status()})
-                return {"ok": res.status < 400, "status": res.status}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            for t in local_tasks:
+                t.cancel()
+            if local_tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*local_tasks, return_exceptions=True),
+                        timeout=2.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            local_still_running = sum(1 for t in local_tasks if not t.done())
+            self._active_stream_id = ""
+            self._active_stream_cursor = 0
+            self._active_accumulated = ""
+            self._active_pushed_len = 0
+
+            if not token:
+                receipt = {
+                    "at": time.time(),
+                    "ok": local_still_running == 0,
+                    "stopped": False,
+                    "local_cancelled": len(local_tasks),
+                    "local_still_running": local_still_running,
+                    "upstream_stopped": False,
+                    "upstream_status": None,
+                    "note": "未配置 Being Token",
+                }
+                self.last_interrupt = receipt
+                if local_tasks and local_still_running == 0:
+                    self.active_state.update(active=False, status="idle", detail="", partial_text="", updated_at=time.time())
+                    self.broadcast_status()
+                return receipt
+
+            if not was_active and not stream_id and not local_tasks:
+                receipt = {
+                    "at": time.time(),
+                    "ok": True,
+                    "stopped": False,
+                    "local_cancelled": 0,
+                    "local_still_running": 0,
+                    "upstream_stopped": False,
+                    "upstream_status": None,
+                    "note": "Being 当前空闲",
+                }
+                self.last_interrupt = receipt
+                return receipt
+
+            probe_state = "not_needed"
+            probe_error = ""
+            if not stream_id:
+                try:
+                    async with self.app["http"].get(
+                        f"{self.base_url}/api/stream/active",
+                        params={"token": token, "after": 0},
+                        timeout=aiohttp.ClientTimeout(total=2),
+                    ) as active_res:
+                        if active_res.status in (204, 404):
+                            probe_state = "none"
+                        elif active_res.status == 200:
+                            active_data = await active_res.json(content_type=None)
+                            if isinstance(active_data, dict):
+                                sid = str(active_data.get("stream_id") or "").strip()
+                                if sid and not active_data.get("finished"):
+                                    stream_id = sid
+                                    probe_state = "found"
+                                else:
+                                    probe_state = "none"
+                            else:
+                                probe_state = "none"
+                        else:
+                            probe_state = "error"
+                            probe_error = f"探测活跃流失败（HTTP {active_res.status}）"
+                except Exception as exc:
+                    probe_state = "error"
+                    probe_error = f"探测活跃流异常（{_safe_error_text(exc)}）"
+
+            if not stream_id and local_tasks and local_still_running == 0:
+                if probe_state == "none":
+                    self.last_error = ""
+                    self.active_state.update(
+                        active=False,
+                        status="idle",
+                        stream_id="",
+                        detail="",
+                        partial_text="",
+                        updated_at=time.time(),
+                    )
+                    receipt = {
+                        "at": time.time(),
+                        "ok": True,
+                        "stopped": True,
+                        "local_cancelled": len(local_tasks),
+                        "local_still_running": 0,
+                        "upstream_stopped": False,
+                        "upstream_status": None,
+                        "upstream_probe": "none",
+                        "note": "本地流已取消且上游确认无活跃流",
+                    }
+                    self.last_interrupt = receipt
+                    self.broadcast_status()
+                    return receipt
+                # 无法证明上游已终止（探测失败/异常）：绝不伪报 stopped=true 或假 idle
+                self.last_error = probe_error or "无法确认上游流是否已终止"
+                receipt = {
+                    "at": time.time(),
+                    "ok": False,
+                    "stopped": False,
+                    "local_cancelled": len(local_tasks),
+                    "local_still_running": 0,
+                    "upstream_stopped": False,
+                    "upstream_status": None,
+                    "upstream_probe": probe_state,
+                    "error": self.last_error,
+                }
+                self.last_interrupt = receipt
+                self.broadcast_status()
+                return receipt
+
+            try:
+                stop_payload = {"stream_id": stream_id} if stream_id else {}
+                async with self.app["http"].post(
+                    f"{self.base_url}/api/stop",
+                    params={"token": token},
+                    json=stop_payload,
+                    timeout=aiohttp.ClientTimeout(total=8),
+                ) as res:
+                    raw_text = ""
+                    res_data = None
+                    try:
+                        raw_text = await res.text()
+                        if raw_text.strip():
+                            res_data = json.loads(raw_text)
+                    except ValueError:
+                        res_data = None
+
+                    if res.status >= 400:
+                        upstream_ok = False
+                        err_msg = ""
+                        if isinstance(res_data, dict):
+                            err_msg = str(res_data.get("error") or res_data.get("detail") or res_data.get("message") or "").strip()
+                        self.last_error = f"停止请求失败（HTTP {res.status}{': ' + err_msg[:80] if err_msg else ''}）"
+                    elif isinstance(res_data, dict):
+                        explicit_fail = (
+                            res_data.get("ok") is False
+                            or res_data.get("stopped") is False
+                            or bool(res_data.get("error"))
+                            or str(res_data.get("status") or "").lower() in ("failed", "error", "denied")
+                        )
+                        upstream_ok = not explicit_fail
+                        if explicit_fail:
+                            err_msg = str(res_data.get("error") or res_data.get("detail") or res_data.get("status") or "响应拒绝停止").strip()
+                            self.last_error = f"停止未生效（{err_msg[:100]}）"
+                    elif not raw_text.strip():
+                        upstream_ok = True
+                    else:
+                        upstream_ok = False
+                        self.last_error = "停止请求返回非预期非 JSON 响应"
+
+                    if "token=" in self.last_error:
+                        import re
+                        self.last_error = re.sub(r"token=[^&\s'\"]+", "token=[REDACTED]", self.last_error)
+
+                    if upstream_ok:
+                        self.last_error = ""
+                        self.active_state.update(
+                            active=False,
+                            status="idle",
+                            stream_id="",
+                            detail="",
+                            partial_text="",
+                            updated_at=time.time(),
+                        )
+                    receipt = {
+                        "at": time.time(),
+                        "ok": upstream_ok and local_still_running == 0,
+                        "stopped": upstream_ok,
+                        "local_cancelled": len(local_tasks),
+                        "local_still_running": local_still_running,
+                        "upstream_stopped": upstream_ok,
+                        "upstream_status": res.status,
+                        "upstream_probe": probe_state,
+                        **({"upstream_ack": res_data.get("status") or res_data.get("stopped")} if isinstance(res_data, dict) and upstream_ok else {}),
+                        **({"error": self.last_error} if not upstream_ok else {}),
+                    }
+                    self.last_interrupt = receipt
+                    self.broadcast_status()
+                    return receipt
+            except Exception as exc:
+                safe_err = _safe_error_text(exc)
+                self.last_error = f"停止请求异常（{safe_err}）"
+                receipt = {
+                    "at": time.time(),
+                    "ok": False,
+                    "stopped": False,
+                    "local_cancelled": len(local_tasks),
+                    "local_still_running": local_still_running,
+                    "upstream_stopped": False,
+                    "upstream_status": None,
+                    "error": self.last_error,
+                }
+                self.last_interrupt = receipt
+                self.broadcast_status()
+                return receipt
+        finally:
+            self._stopping = False

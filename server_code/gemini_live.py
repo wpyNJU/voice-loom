@@ -101,6 +101,9 @@ class Live:
         self.last_auto_sync=0.0
         self.apikey=key("gemini","GEMINI_API_KEY")
         self.qwenkey=key("aliyun","ALIYUN_API_KEY")
+        self.bosonkey=key("boson","BOSON_API_KEY")
+        self.grokkey=key("x","XAI_API_KEY") or key("xai","XAI_API_KEY") or key("grok","GROK_API_KEY")
+        self.openrouterkey=key("openrouter","OPENROUTER_API_KEY")
         self.bridge=key("livebridge","LOOM_BRIDGE_KEY")
         app.cleanup_ctx.append(self.tasks.lifecycle)
         app.on_shutdown.append(self.shutdown)
@@ -463,7 +466,7 @@ class Live:
         state={"voice":False,"last_speech":0.,"busy":False,"playing":False,"event":None,"last_activity":time.monotonic(),
                "answer":"","input":"","turn":None,"event_sent":0.,"announced_turn":None,"vidu_bridge":None}
         try:
-            credentials={"gemini":self.apikey,"qwen":self.qwenkey,"doubao":token}
+            credentials={"gemini":self.apikey,"qwen":self.qwenkey,"doubao":token,"boson":self.bosonkey,"grok":self.grokkey,"cascade":(self.qwenkey,self.openrouterkey,token)}
             async with connect_peer(self.app["http"],provider,credentials[provider]) as peer:
                 prompt,context=self.front_context(token,provider)
                 state["snapshot_at"]=context["Being"]["同步时间"]
@@ -490,14 +493,6 @@ class Live:
                             if state["voice"]:self.voices.add(ws)
                             else:self.voices.discard(ws)
                             await peer.set_voice(state["voice"])
-                            if was_voice and not state["voice"] and token:
-                                cnt,_=self.unsynced_stats()
-                                if cnt>0:
-                                    async def _sync_on_end():
-                                        res=await self.sync_unsynced(req,token,reason="voice_end")
-                                        if not ws.closed and (res.get("synced") or res.get("error")):
-                                            await ws.send_json({"type":"tool_event","name":"auto_sync_voice_end","result":res})
-                                    asyncio.create_task(_sync_on_end())
                         elif kind=="audio" and state["voice"]:
                             pcm=d.get("data","")
                             if isinstance(pcm,str) and len(pcm)<=32000:
@@ -558,7 +553,7 @@ class Live:
                         inp=c.get("inputTranscription",{}).get("text","")
                         if inp:
                             state["last_speech"]=time.monotonic()
-                            if provider in ("doubao","qwen"):
+                            if provider in ("doubao","qwen","boson","grok","cascade"):
                                 clean_inp=inp.strip()
                                 if clean_inp:
                                     self.save("user",clean_inp)
@@ -602,15 +597,6 @@ class Live:
                             elif eid:release()
                             state.update(answer="",input="",busy=False)
                             await ws.send_json({"type":"turn","event":eid if answer else None})
-                            if token and time.monotonic()-self.last_auto_sync>=AUTO_SYNC_COOLDOWN_SECS:
-                                cnt,chars=self.unsynced_stats(since=self.started_at)
-                                if cnt>=AUTO_SYNC_MSG_THRESHOLD or chars>=AUTO_SYNC_CHAR_THRESHOLD:
-                                    self.last_auto_sync=time.monotonic()
-                                    async def _sync_on_threshold():
-                                        res=await self.sync_unsynced(req,token,reason="threshold")
-                                        if not ws.closed and (res.get("synced") or res.get("error")):
-                                            await ws.send_json({"type":"tool_event","name":"auto_sync_threshold","result":res})
-                                    asyncio.create_task(_sync_on_threshold())
                     if not ws.closed:raise ValueError("实时模型会话已结束，请重新连接")
                 async def notifications():
                     monitor=self.app.get("monitor")

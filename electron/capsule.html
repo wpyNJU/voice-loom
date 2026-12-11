@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Loom · 悬浮胶囊</title>
+  <link rel="stylesheet" href="./capsule.css" />
+</head>
+<body>
+  <div class="stage">
+    <div
+      id="capsule"
+      class="capsule"
+      data-mode="idle"
+      tabindex="0"
+      role="button"
+      aria-label="悬浮胶囊，单击开始通话，双击展开完整面板"
+      title="单击开始通话 · 双击展开完整面板 · 拖动移动"
+    >
+      <span class="scanline" aria-hidden="true"></span>
+      <div class="orb-wrap" aria-hidden="true">
+        <span class="ring"></span>
+        <span class="ripple ripple-1"></span>
+        <span class="ripple ripple-2"></span>
+        <span class="orb"></span>
+        <span class="bars">
+          <i></i><i></i><i></i><i></i><i></i>
+        </span>
+      </div>
+      <div class="meta">
+        <div id="brand-name" class="brand">Loom</div>
+        <div id="status-label" class="status-label">正在连接</div>
+      </div>
+    </div>
+  </div>
+  <script src="./capsule.js"></script>
+</body>
+</html>

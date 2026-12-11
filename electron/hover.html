@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Loom · 状态悬浮卡</title>
+  <link rel="stylesheet" href="./hover.css" />
+</head>
+<body>
+  <div class="wrap">
+    <div id="card" class="card" data-tone="idle">
+      <div class="header">
+        <div class="title-group">
+          <span class="dot"></span>
+          <span id="being-name" class="name">Loom</span>
+        </div>
+        <div class="badges">
+          <span id="voice-badge" class="voice-pill" hidden>通话中</span>
+          <span id="being-badge" class="pill">空闲待机</span>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="subtitles">
+        <div id="speech-empty" class="empty">暂无字幕 · 单击胶囊开始通话</div>
+
+        <div id="subtitle-block" class="speaker-block" data-speaker="being" hidden>
+          <div class="speaker-head">
+            <span id="speaker-tag" class="speaker-tag">Being</span>
+            <span id="speaker-meta" class="meta-tag">实时</span>
+          </div>
+          <div id="speaker-box" class="speaker-box">
+            <div id="speaker-text" class="speaker-text"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="./hover.js"></script>
+</body>
+</html>

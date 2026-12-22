@@ -1,12 +1,82 @@
-# Voice Loom
+# Voice Loom · 全双工 Computer Use
+
+在 macOS 上，Voice Loom 可以一边看屏幕、操作键鼠，一边听你修改指令。比如先说「打开备忘录，列出周末采购清单」，写到一半再说「只留早餐食材」。你可以在同一个页面查看它理解的目标、执行过的动作和慢脑给出的下一步建议。
+
+[部署与网关协议](docs/computer-use.md) · [控制页面源码](web/cu-demo.html) · [普通语音通话](#接通第一次通话) · [Electron 悬浮窗](#electron-桌面悬浮窗设计macos)
+
+## 快速启动 Computer Use
+
+需要 **macOS、Python 3.11+ 和 Xcode Command Line Tools**。默认选中的自部署模式需要另行提供兼容的推理网关。想先看页面，可以保留默认配置，桌面控制此时处于关闭状态。
+
+```bash
+git clone -b feature/full-duplex-computer-use https://github.com/wpyNJU/voice-loom.git
+cd voice-loom
+python3 -m venv venv
+./venv/bin/python -m pip install aiohttp cryptography
+cp -n .env.example .env
+```
+
+编辑 `.env`，按需要选择服务。修改配置后重启桌面服务。
+
+| 要使用的功能 | 需要配置的内容 |
+| --- | --- |
+| 允许操作桌面 | 设置 `COMPUTER_USE_ENABLED=1`，给启动程序授予 macOS 辅助功能和屏幕录制权限 |
+| 自部署全双工快脑 | 填入 `SELF_CUA_WS_URL`，网关要求鉴权时再填 `SELF_CUA_API_KEY` |
+| 直接使用云端快脑 | 页面选择 Gemini Live 或 DeepSeek，分别配置 `GEMINI_API_KEY` 或 `OPENROUTER_API_KEY` |
+| 慢脑规划、语音意图和场景判断 | 为兼容的视觉模型配置 `ALIYUN_API_KEY`、`OPENAI_API_KEY` 或 `DACALL_API_KEY` 之一 |
+| 持续语音插话 | 配置 `BEING_TOKEN` 和 `DOUBAO_REALTIME_URL`，并允许麦克风访问。纯文字任务可跳过 |
+
+```bash
+bash start_desktop.sh
+```
+
+打开 **[本机控制页](http://127.0.0.1:8783/cu-demo)**，也可以从桌面首页点击 **Computer Use**。首次启用会编译原生组件。
+
+> 屏幕画面和任务内容会发送到所选模型服务，开启语音后音频会发送到语音服务。请只连接可信服务，先关闭敏感窗口。任务记录保存在本机 `state/cu_tasks/`。
+
+### 第一次试用
+
+1. 打开一个空白文本窗口，给任务设置较小的步数上限，输入「在当前窗口写三行早餐清单」，点击「开始执行」。
+2. 执行中在「插话纠偏」输入「改成两人份」，或开启「持续语音插话」直接说出修改要求。持续语音也可以从空闲状态直接发起任务，无需预填总目标。
+3. 查看执行记录，核对屏幕上的实际结果。需要接管时按 **Esc** 或点击「紧急停止」。如果持续语音仍在待命，单独关闭监听。
+
+## 快脑和慢脑如何协作
+
+以下以自部署全双工模式为例。屏幕帧持续发送，慢脑在后台判断目标和进度，快脑根据最新画面选择具体动作。
+
+| 组件 | 负责什么 |
+| --- | --- |
+| [语音与页面入口](server_code/cu_demo.py) | 接收文字和语音转写。新语音会话从空目标开始，结合近期对话和当前截图解析指令，允许后续修改长期目标 |
+| [慢脑](server_code/cu_supervisor.py) | 判断当前阶段、完成条件和场景，遇到重复操作或画面无变化时提出新策略 |
+| [快脑上下文](server_code/cu_state.py) | 组装当前版本的目标、完成条件、当前阶段、下一步和预期变化，再附上最近 2 条注意事项与当前任务最近 4 步的动作和结果 |
+| [全双工引擎](server_code/cu_duplex.py) | 通过 WebSocket 发送任务上下文和屏幕帧，接收动作并反馈结果。用户改口后，丢弃带有旧目标版本的动作 |
+| [本地执行器](server_code/computer_use.py) | 调用 macOS 原生组件采集屏幕、定位控件、执行键鼠动作并显示状态 |
+
+快脑不会收到所有历史任务的完整记录。举例来说，点击「保存」后，执行器能确认点击已发出。即使下一帧出现变化，也可能只是弹出了文件名对话框。此时仍需对照完成条件，确认文件确实保存成功。
+
+### 赛车游戏何时接管键盘
+
+[场景判断与按键控制](server_code/game_control.py) 会区分实际游玩、菜单、加载、暂停、广告、结算和桌面。任务里提到「赛车」会触发场景检查，进入游戏模式还要看画面。
+
+- **进入**时，慢脑需识别到正在游玩。置信度达到 0.88 且给出画面依据时可立即切换。较弱的判断需要在 5 秒内再次得到同方向确认，低于 0.60 的结果会被忽略。
+- **退出**时，看到菜单、暂停或结算等画面会触发退出判断。加载画面需要二次确认。自部署模式在等待退出确认时先松开按键，避免继续踩油门或误操作菜单。
+- **排查延迟**时，可在本地任务 JSON 的 `scene_log` 查看场景、置信度、画面依据、耗时和切换结果。超过 3.5 秒或乱序的判断会被丢弃。
+
+### 运行回归测试
+
+```bash
+PYTHONPATH=server_code ./venv/bin/python -m unittest discover -s tests -v
+```
+
+测试覆盖 [语音上下文](tests/test_voice_context.py)、[游戏控制](tests/test_game_control.py) 和 [页面访问限制](tests/test_cu_demo.py)。测试使用模拟输入，真实录屏、麦克风和模型连接需要在本机验证。
+
+---
+
+## Voice Loom 语音桌面
 
 **一个 Being，两种模型。** 前台用低延迟语音模型听你说话、当场回应，后台用擅长推理的大模型（thinking 模型）深入思考、写入记忆和执行任务。两者都是 Being。Voice Loom 解决的是分工之后的两个问题：怎么让两边记得同一件事？什么时候应该让后台接手，而前台仍然知道事情做到了哪一步？
 
 假设你在通话里说：「以后开会首选 204，帮我订今天下午的会议室。」前台要听出这是两个需求：记住一个长期偏好，完成一次预订。它可以马上接话，但不能把「听懂了」说成「订好了」。后台执行期间，你仍然能交谈或追问进度；拿到真实结果后，前台再告诉你订到了哪间。这个例子说明分工，不代表本仓库自带日历工具；实际能做什么取决于接入的 Being。
-
-## 全双工 Computer Use（macOS）
-
-从桌面首页进入 `/cu-demo`，可边看屏幕边执行操作，支持语音插话、动态目标和游戏按键控制。默认关闭，请先阅读[配置和使用说明](docs/computer-use.md)。
 
 ## 设计思想与当前实现
 
@@ -43,7 +113,7 @@
 需要 Git、Python **3.11 或更新版本**（实时连接用到 `asyncio.timeout`）和浏览器。前端是静态 HTML、CSS 和 JavaScript，不需要 Node.js 构建。先启动页面，再配置要用的服务；不必一次申请所有厂商的密钥。
 
 ```sh
-git clone https://github.com/wpyNJU/voice-loom.git
+git clone -b feature/full-duplex-computer-use https://github.com/wpyNJU/voice-loom.git
 cd voice-loom
 ```
 

@@ -16,9 +16,29 @@ import aiohttp
 
 import computer_use
 import cu_state
+import cu_inputs
+import cu_zoom
 import cu_supervisor
-from game_control import GamePad, SceneGate, KEY_ACTIONS
+from game_control import GamePad, SceneGate, KEY_ACTIONS, LoadingWait
 from realtime_peers import connect_peer
+
+
+def _handoff(rec, event):
+    log = rec.setdefault("handoff_log", [])
+    log.append(dict(event=event, ts=time.time(), step=rec.get("step",0),
+                    goal_version=rec.get("goal_version",1)))
+    del log[:-60]
+    cu_state.save_task(rec)
+
+
+def _map_crop(action, crop):
+    if not crop:
+        return
+    left, top, right, bottom = crop
+    for x, y in (("x", "y"), ("x2", "y2")):
+        if action.get(x) is not None and action.get(y) is not None:
+            action[x] = left + min(1000, max(0, float(action[x]))) * (right-left) / 1000
+            action[y] = top + min(1000, max(0, float(action[y]))) * (bottom-top) / 1000
 
 
 def _temporal_diff_ratio(prev_bytes: bytes, curr_bytes: bytes) -> float:
@@ -43,6 +63,47 @@ def _temporal_diff_ratio(prev_bytes: bytes, curr_bytes: bytes) -> float:
     return min(1.0, max(len_diff * 2.5, byte_diff))
 
 
+class MediaPause:
+    """A pause toggle is not idempotent. One dispatch per goal version."""
+    def __init__(self, goal):
+        text = goal.lower()
+        self.enabled = any(t in text for t in ("暂停", "pause", "停止播放")) and not any(
+            t in text for t in ("然后继续", "再播放", "再恢复", "暂停后播放"))
+        self.sent = False
+        self.blocked = 0
+        self.positions = []
+
+    def classify(self, action):
+        if not self.enabled:
+            return ""
+        kind = action.get("action")
+        if kind in ("hotkey", "key_down", "key_hold", "hold"):
+            key = str(action.get("keys", "")).lower()
+            if key in ("space", "spacebar", " ", "playpause", "play_pause", "k"):
+                return "block" if self.sent else "toggle"
+        if kind not in ("click", "double_click"):
+            return ""
+        if self.sent:
+            return "block"
+        x, y = action.get("x"), action.get("y")
+        if x is not None and y is not None and any(
+            abs(float(x)-px) <= 25 and abs(float(y)-py) <= 25 for px,py in self.positions
+        ):
+            return "block"
+        label = (str(action.get("target", "")) + " " + str(action.get("thought", ""))).lower()
+        if not label.strip() or any(t in label for t in ("暂停", "停播", "播放按钮", "pause", "play button", "playback")):
+            return "toggle"
+        return ""
+
+    def record(self, action, intent):
+        if not self.enabled:
+            return
+        if action.get("action") == "click" and action.get("x") is not None and action.get("y") is not None:
+            self.positions.append((float(action["x"]), float(action["y"])))
+        if intent == "toggle":
+            self.sent = True
+
+
 class FullDuplexRunner:
     """管理全双工直播流操控会话：后台持续推流 + 流式动作执行 + 随时插话纠偏 + ESC 退出。"""
 
@@ -52,13 +113,16 @@ class FullDuplexRunner:
         self._task: asyncio.Task | None = None
         self._stop_flag = False
         self._stop_reason = ""
-        self._speech = asyncio.Event()
+        self._control_changed = asyncio.Event()
+        self._waiting_for_human = False
+        self._restart_on_resume = False
         self._steer_q: asyncio.Queue[str] = asyncio.Queue()
         self._resume_q: asyncio.Queue[str] = asyncio.Queue()
         self._hud: computer_use.ControlHud | None = None
         self.active = False
         self.dialogue_history: list[dict[str, Any]] = []
         self.session_goal = ""
+        self.last_success = None
         self.last_goal: str = ""
         self.last_direction: str = ""
 
@@ -71,13 +135,15 @@ class FullDuplexRunner:
         if not self.active or not t:
             return False
         self._steer_q.put_nowait(t)
-        self._speech.set()
+        self._control_changed.set()
         return True
 
     def resume(self, note: str = "") -> bool:
-        if not self.active:
+        if not self.active or self._stop_flag or not self._waiting_for_human or not self._resume_q.empty():
             return False
         self._resume_q.put_nowait((note or "用户已完成接管，请继续执行").strip())
+        if self._restart_on_resume:
+            self._control_changed.set()
         return True
 
     def stop(self, reason: str = "用户主动停止") -> None:
@@ -105,6 +171,7 @@ class FullDuplexRunner:
         initial_direction: str = "",
         initial_success: str = "",
         session_goal: str = "",
+        initial_frame: str = "",
     ) -> None:
         previous = self._task
         if previous and not previous.done():
@@ -118,6 +185,7 @@ class FullDuplexRunner:
                 break
         self.session_goal = session_goal[:160]
         self._waiting_for_human = False
+        self._restart_on_resume = mode == "self_hosted"
         self._resume_q = asyncio.Queue()
         self.active = True
 
@@ -129,7 +197,7 @@ class FullDuplexRunner:
                 openai_key, aliyun_key, dacall_key,
                 max(0.5, min(5.0, fps)), max(0, int(max_steps)), resume_task_id,
                 initial_direction=initial_direction, initial_success=initial_success,
-                openrouter_key=openrouter_key,
+                openrouter_key=openrouter_key, initial_frame=initial_frame,
             )
 
         self._task = asyncio.create_task(run_after_cleanup())
@@ -145,6 +213,7 @@ class FullDuplexRunner:
         act_obj: dict[str, Any],
         latest_img_b64: str,
         hud: computer_use.ControlHud,
+        image_crop=None,
     ) -> tuple[dict[str, Any], str, dict[str, Any]]:
         act = str(act_obj.get("action") or "").strip().lower()
         target = str(act_obj.get("target") or "").strip()
@@ -163,6 +232,7 @@ class FullDuplexRunner:
             elif latest_img_b64:
                 ocr_loc = await computer_use.find_ocr_target(latest_img_b64, target)
                 if ocr_loc and ocr_loc.get("found"):
+                    _map_crop(ocr_loc, image_crop)
                     exec_args["x"] = ocr_loc["x"]
                     exec_args["y"] = ocr_loc["y"]
                     locate_tag = f"OCR({ocr_loc.get('ms', 0)}ms)"
@@ -200,13 +270,30 @@ class FullDuplexRunner:
         initial_direction: str = "",
         initial_success: str = "",
         openrouter_key: str = "",
+        initial_frame: str = "",
     ) -> None:
+        scope = hashlib.sha256((server_url or os.getenv("SELF_CUA_WS_URL") or "").strip().encode()).hexdigest()
         rec = cu_state.load_task(resume_task_id) if resume_task_id else None
+        if not resume_task_id and mode == "self_hosted":
+            candidate, exact = cu_state.checkpoint_candidate(goal, scope)
+            if candidate and (exact or await cu_supervisor.confirms_continuation(
+                    self.app["http"], goal, candidate["goal"], aliyun_key, openai_key, dacall_key)):
+                rec = candidate
+                resume_task_id = rec["id"]
+                goal = rec["goal"]
+                initial_direction = ""
+                rec["goal_version"] = rec.get("goal_version", 1) + 1
+                max_steps = rec["step"] + max_steps if max_steps else 0
+                rec["max_steps"] = max_steps
+                _handoff(rec, "matched_checkpoint")
         if rec:
             rec["status"] = "running"
+            rec["summary"] = ""
             rec["mode"] = mode
             if goal and goal.strip() != rec["goal"]:
                 cu_state.apply_resolved_intent(rec, goal, goal, is_new_task=True)
+            if mode == "self_hosted" and rec.get("step"):
+                rec["direction"] = rec["expected"] = ""
             if initial_direction:
                 rec["direction"] = initial_direction
             cu_state.save_task(rec)
@@ -217,6 +304,11 @@ class FullDuplexRunner:
             rec["success"] = initial_success[:160]
             cu_state.save_task(rec)
 
+        if mode == "self_hosted":
+            rec["gateway_scope"] = scope
+            cu_state.save_task(rec)
+        cu_inputs.begin(rec)
+        cu_inputs.record(rec, "voice.initial", initial_frame)
         self.last_goal = rec.get("goal", "")
         self.last_direction = rec.get("direction", "")
 
@@ -249,10 +341,24 @@ class FullDuplexRunner:
                 "draft": rec.get("draft", ""),
             })
 
+            resume_note = "从任务断点继续" if resume_task_id and step_count else ""
+
             async def run_version():
+                rec.pop("action_state", None)
+                rec["state_tracking"] = True
+                prior = cu_state.related_state(self.last_success, rec["goal"])
+                rec.pop("prior_state", None)
+                if prior and cu_state.window_reference(prior, rec["goal"]):
+                    grounded = cu_state.ground_reference({"intent":"new_task"}, prior, rec["goal"])
+                    rec.update(goal=grounded["resolved_goal"], direction="", success=grounded["success"])
+                if prior:
+                    current = await computer_use.observe_focus(prior["window"])
+                    prior["current"] = current.get("reference_state", "未知")
+                    rec["prior_state"] = prior
                 if mode == "self_hosted":
                     return await self._run_self_hosted(
                         rec, server_url, server_api_key, fps, max_steps, hud, on_event,
+                        resume_note=resume_note,
                         openai_key=openai_key, aliyun_key=aliyun_key, dacall_key=dacall_key)
                 if mode == "deepseek_duplex":
                     return await self._run_deepseek_duplex(
@@ -268,12 +374,12 @@ class FullDuplexRunner:
                     break
                 if self._steer_q.empty():
                     # Keep the utterance in the queue until the old worker has drained.
-                    self._speech.clear()
+                    self._control_changed.clear()
                     worker = asyncio.create_task(run_version())
-                    signal = asyncio.create_task(self._speech.wait())
+                    signal = asyncio.create_task(self._control_changed.wait())
                     try:
                         await asyncio.wait((worker, signal), return_when=asyncio.FIRST_COMPLETED)
-                        if self._steer_q.empty():
+                        if self._steer_q.empty() and not (mode == "self_hosted" and self._waiting_for_human):
                             status, summary, step_count = await worker
                             break
                     finally:
@@ -283,14 +389,35 @@ class FullDuplexRunner:
                 if self._stop_flag or not self.app.get("computer_use_enabled"):
                     status, summary = "stopped", "已停止控制"
                     break
+                # H20 may stop inference after need_human. Drain the old socket
+                # before waiting, then create a clean session on explicit resume.
+                resume_note = ""
+                if mode == "self_hosted" and self._waiting_for_human:
+                    while self._resume_q.empty() and self._steer_q.empty():
+                        self._control_changed.clear()
+                        await self._control_changed.wait()
+                    if not self._resume_q.empty():
+                        note = self._resume_q.get_nowait()
+                        if self._steer_q.empty():
+                            resume_note = note
+                            self._waiting_for_human = False
+                            rec["goal_version"] = rec.get("goal_version", 1) + 1
+                            rec["direction"] = rec["expected"] = ""
+                            _handoff(rec, "resume_requested")
+                            await hud.clear_ask()
+                            await hud.update("正在重新连接快脑，等待最新画面")
+                            await on_event({"phase":"human_resuming", "task_id":sid})
+                            continue
                 # Reopen the transport for every revision. Older GPU servers may
                 # omit sequence numbers, so even their late done events are isolated.
                 txt = self._steer_q.get_nowait()
                 step_count = rec.get("step", 0)
                 await hud.update("正在结合语音和当前画面理解指令")
                 frame, mime = await computer_use.capture_screen_local(max_dim=960)
+                cu_inputs.record(rec, "voice.steer", frame)
                 resolved = await cu_supervisor.resolve_voice_intent(
                     self.app["http"], txt, recent_dialogue=self.dialogue_history,
+                    prior_state=cu_state.related_state(self.last_success, txt),
                     session_goal=self.session_goal, active_goal=rec["goal"], active_direction=rec.get("direction", ""),
                     active_subgoals=rec.get("subgoals"), is_running=True, frame=frame, mime=mime,
                     aliyun_key=aliyun_key, openai_key=openai_key, dacall_key=dacall_key)
@@ -338,6 +465,7 @@ class FullDuplexRunner:
             rec["step"] = step_count
             cu_state.save_task(rec)
             await hud.close()
+            await cu_inputs.finish(rec)
             try:
                 if self._task is not asyncio.current_task():
                     return
@@ -365,9 +493,12 @@ class FullDuplexRunner:
         openai_key: str = "",
         aliyun_key: str = "",
         dacall_key: str = "",
+        resume_note: str = "",
     ) -> tuple[str, str, int]:
         sid = rec["id"]
         goal = rec["goal"]
+        before = {}
+        completion_rechecks = 0
         url = (server_url or os.getenv("SELF_CUA_WS_URL") or "").strip()
         endpoint = urlsplit(url)
         if not endpoint.hostname or not (endpoint.scheme == "wss" or (
@@ -398,6 +529,7 @@ class FullDuplexRunner:
         in_flight_infer = False
         infer_sent_at = 0.0
         batch_done_at = 0.0
+        media = MediaPause(goal)
         last_click_pos: tuple[float, float, float] = (-999.0, -999.0, 0.0)
         post_action_min_ts = 0.0
         post_action_fallback_ts = 0.0
@@ -412,10 +544,13 @@ class FullDuplexRunner:
         held_keys: set[str] = set()
         pad = GamePad(computer_use.execute_action, held_keys)
         gate = SceneGate(rec)
+        zoom = cu_zoom.Zoom()
+        loading = LoadingWait()
         fail_streak = 0
         last_supervised_step = 0
         same_spot_replans = 0
-        pause_until = 0.0
+        wake_timer = None
+        resume_step = step_count
         human_paused = self._waiting_for_human = False
         blocked_click_spot: tuple[float, float, float] | None = None  # (x, y, expire_ts)
         supervisor_task: asyncio.Task | None = None
@@ -425,7 +560,10 @@ class FullDuplexRunner:
         async def _enter_human_pause(ws_conn, msg_text: str) -> None:
             """模型需要用户接管时：不退出会话！在屏幕上弹出对话卡片，静待用户处理完点击「继续」或语音插话。"""
             nonlocal human_paused
+            if human_paused:
+                return
             human_paused = self._waiting_for_human = True
+            _handoff(rec, "need_human")
             await pad.release()
             if held_keys:
                 try:
@@ -442,26 +580,23 @@ class FullDuplexRunner:
                 "message": msg_text,
             })
 
-        async def _resume_from_human(ws_conn, note_text: str) -> None:
-            nonlocal human_paused
-            if not human_paused:
-                return
-            human_paused = self._waiting_for_human = False
-            await hud.clear_ask()
-            await hud.update(f"⚡ AI 已恢复操控 · {note_text[:22]}")
-            await on_event({"phase": "human_resumed", "task_id": sid, "note": note_text})
-            hint_msg = f"【用户已完成人工接管并指示继续】{note_text}。请根据当前最新桌面画面继续推进任务。"
-            if not ws_conn.closed:
-                await ws_conn.send_json({"type": "interrupt", "hint": hint_msg, "text": hint_msg, "instruction": hint_msg})
-            recent_clicks.clear()
-            recent_sigs.clear()
-            force_next_frame.set()
+            self._control_changed.set()
 
         async def _sync_system1_context(ws_conn, hint_msg: str = "", include_shared_mem: bool = False) -> None:
             """把 System 2 最新的完整目标、方向指导、子目标进度和避坑点同步刷新到 System 1 的常驻上下文里。"""
             if ws_conn.closed:
                 return
             ctx = cu_state.format_system1_context(rec, include_shared_mem=include_shared_mem)
+            if resume_note and step_count == resume_step:
+                ctx += "\n【恢复执行】" + resume_note[:120] + "。先核实新画面，从当前进度继续，勿重复已完成步骤。"
+                if rec.get("facts"):
+                    ctx += "\n已收集资料：" + str(rec["facts"])[:1200]
+                if rec.get("draft"):
+                    ctx += "\n已有草稿：" + str(rec["draft"])[:3000]
+            if control_mode == "office":
+                ctx += "\n" + cu_zoom.PROMPT
+                if media.enabled:
+                    ctx += "\n暂停只切换一次。若当前显示播放三角形，说明已暂停。已发送暂停后只核实，无法确认则交还用户。"
             self.last_goal = rec.get("goal", "")
             self.last_direction = rec.get("direction", "")
             await ws_conn.send_json({
@@ -489,6 +624,7 @@ class FullDuplexRunner:
                 return
             await pad.release()
             latest_frame["b64"] = ""
+            frame_crops.clear()
             if target_mode == "game":
                 clean_crop: tuple[float, float, float, float] | None = None
                 if isinstance(crop, (list, tuple)) and len(crop) == 4:
@@ -518,7 +654,7 @@ class FullDuplexRunner:
                     "screen_height": src_h,
                 })
                 await hud.update(f"🎮 游戏极速模式 [480px · {crop_tag}] · 按 ESC 退出")
-                await hud.show_ai_say(f"🎮 已切换至游戏极速模式（480px · {crop_tag} · 0ms推流）{(' · ' + game_controls) if game_controls else ''}")
+                await hud.show_ai_say(f"🎮 已切换至游戏极速模式（480px · {crop_tag} · 目标 8 FPS）{(' · ' + game_controls) if game_controls else ''}")
                 await on_event({
                     "phase": "mode_switch",
                     "task_id": sid,
@@ -571,7 +707,7 @@ class FullDuplexRunner:
             snap_step = step_count
 
             async def _bg_supervise():
-                nonlocal same_spot_replans, game_controls, step_count, executing_action, awaiting_post_action_frame, batch_done_at, in_flight_infer, pause_until
+                nonlocal same_spot_replans, game_controls, step_count, executing_action, awaiting_post_action_frame, batch_done_at, in_flight_infer, wake_timer
                 try:
                     full_reason = f"[当前模式:{control_mode}] {reason}"
                     if same_spot_replans >= 2:
@@ -589,6 +725,8 @@ class FullDuplexRunner:
                         dacall_key=dacall_key,
                         fast_game_mode=(control_mode == "game" or is_game_goal), previous_frame=previous,
                     )
+                    if media.sent:
+                        return
                     if not sup or self._stop_flag or ws_conn.closed or not self._steer_q.empty():
                         return
                     if human_paused or epoch != gate.epoch:
@@ -597,6 +735,21 @@ class FullDuplexRunner:
                     if rec["scene_log"][-1]["stale"] and (gate.interested or control_mode == "game"):
                         return
                     decision = str(sup.get("decision") or "continue").strip().lower()
+                    now = time.monotonic()
+                    was_waiting = now < loading.until
+                    if loading.update(sup, rec.get("goal_version", 1), now):
+                        if wake_timer:
+                            wake_timer.cancel()
+                        delay = loading.until - now
+                        wake_timer = asyncio.get_running_loop().call_later(delay, force_next_frame.set)
+                        awaiting_post_action_frame = False
+                        in_flight_infer = False
+                        async with action_exec_lock:
+                            await pad.release()
+                        await hud.update(f"⏳ 加载中，暂停快脑操作最多 {delay:g} 秒")
+                    elif was_waiting and not loading.until:
+                        force_next_frame.set()
+                    rec["scene_log"][-1]["wait_ms"] = max(0, round((loading.until - now) * 1000))
                     analysis = str(sup.get("analysis") or "").strip()
                     directive = str(sup.get("directive") or "").strip()
                     user_msg = str(sup.get("user_message") or analysis).strip()
@@ -656,6 +809,9 @@ class FullDuplexRunner:
                             pad.configure(sup if msw == "game" else {}, rec["goal"] if msw == "game" else "")
                             await _switch_mode(ws_conn, msw, crop=sup.get("game_crop"), controls=new_gc or directive)
                             return
+                    if decision == "wait" or (sup.get("scene") == "loading" and decision in ("continue", "replan")):
+                        # Do not send a second, unbounded wait instruction to the gateway.
+                        return
                     if control_mode == "game":
                         if new_gc:
                             game_controls = new_gc[:180]
@@ -668,13 +824,7 @@ class FullDuplexRunner:
 
                     if decision == "need_human":
                         await _enter_human_pause(ws_conn, user_msg or analysis or "需要你人工接管当前步骤，处理完成后点「继续」即可。")
-                    elif decision == "wait":
-                        wait_s = max(2.0, min(20.0, float(sup.get("wait_seconds") or 6)))
-                        pause_until = time.monotonic() + wait_s
-                        await hud.update(f"⏳ 等待下载/加载中（{int(wait_s)}s）· {analysis[:20]}")
-                        hint_msg = f"【System 2 等待指令】{analysis}。请等待 {int(wait_s)} 秒让下载/加载完成，绝对不要重复点击下载按钮！"
-                        await ws_conn.send_json({"type": "interrupt", "hint": hint_msg, "text": hint_msg, "instruction": hint_msg})
-                    elif decision == "batch" and control_mode != "game" and isinstance(sup.get("actions"), list) and sup.get("actions"):
+                    elif decision == "batch" and not media.enabled and control_mode != "game" and isinstance(sup.get("actions"), list) and sup.get("actions"):
                         batch_list = [a for a in sup["actions"][:12] if isinstance(a, dict)]
                         has_draw = any(str(a.get("action") or "").lower() == "draw_path" for a in batch_list)
                         # 防“3秒前的慢脑抢方向盘”：若慢脑思考期间 H20 已经往前跑了 >=2 步（且非手绘任务），说明截屏已过期，绝不盲目执行旧连招导致重复输入/双开！
@@ -899,11 +1049,19 @@ class FullDuplexRunner:
                 previous_frame = None
                 mode_seq = 0
                 sent_epoch = -1
+                resumed_generation = 0
 
-                async def _send_binary_jpeg(raw_jpeg: bytes, seq_num: int, force_infer: bool) -> None:
-                    nonlocal previous_frame, mode_seq, sent_epoch
-                    if ws.closed or self._stop_flag:
+                frame_crops = {}
+                frame_times = {}
+
+                async def _send_binary_jpeg(raw_jpeg: bytes, seq_num: int, ev: dict, force_infer: bool) -> None:
+                    nonlocal previous_frame, mode_seq, sent_epoch, resumed_generation
+                    if ws.closed or self._stop_flag or human_paused:
                         return
+                    if time.monotonic() >= loading.until and resumed_generation != loading.generation:
+                        resumed_generation = loading.generation
+                        mode_seq = seq_num
+                        force_infer = True
                     if sent_epoch != gate.epoch:
                         mode_seq, sent_epoch = seq_num, gate.epoch
                     now = time.monotonic()
@@ -919,7 +1077,17 @@ class FullDuplexRunner:
                     flags = 0x01 if force_infer else 0x00
                     hdr = struct.pack("!BBHHIH", 0x01, flags, src_w, src_h, seq_num, 0)
                     try:
+                        frame_crops[seq_num] = ev.get("crop")
+                        frame_crops.pop(seq_num - 128, None)
+                        frame_times[seq_num] = now
+                        frame_times.pop(seq_num - 128, None)
+                        cu_inputs.record(rec, "fast.h20", raw_jpeg, frame_seq=seq_num, mode=control_mode,
+                                         crop=ev.get("crop"), force=force_infer, screen=[src_w, src_h],
+                                         capture=ev.get("source"), size=[ev.get("w"),ev.get("h")])
                         await ws.send_bytes(hdr + raw_jpeg)
+                        if resume_note and not first_frame.is_set():
+                            _handoff(rec, "fresh_frame_sent")
+                            _spawn_supervisor(ws, "接管后重新核对最新画面和下一步")
                         first_frame.set()
                     except (ConnectionResetError, RuntimeError, aiohttp.ClientError):
                         pass
@@ -930,36 +1098,21 @@ class FullDuplexRunner:
                     while not self._stop_flag and not ws.closed and self.app.get("computer_use_enabled"):
                         stream_reload_ev.clear()
                         is_game = (control_mode == "game")
-                        # 办公模式底层采样保持 6FPS（166ms/tick，静止帧 0.05ms 跳过零带宽），避免 2FPS 下每步白等 500~1000ms！
-                        cur_fps = 8.0 if is_game else max(6.0, fps)
-                        cur_width = 480 if is_game else 960
-                        cur_quality = 0.52 if is_game else 0.62
-                        cur_crop = game_crop if is_game else None
-                        cur_diff = 0.004 if is_game else 0.012
-                        fast_stream = computer_use.FastScreenStream(
-                            fps=cur_fps,
-                            width=cur_width,
-                            quality=cur_quality,
-                            crop=cur_crop,
-                            diff_thresh=cur_diff,
-                        )
-                        if not await fast_stream.start():
-                            break
+                        fast_stream = computer_use.ModeScreenStream(is_game, fps, game_crop, (src_w, src_h), rec)
+                        cur_fps = fast_stream.fps
                         reloaded = False
                         try:
                             while not self._stop_flag and not ws.closed and self.app.get("computer_use_enabled"):
                                 if stream_reload_ev.is_set():
                                     reloaded = True
                                     break
-                                ev = await fast_stream.read_event(timeout=min(1.5, max(0.5, 2.0 / cur_fps)))
-                                if ev is None:
-                                    if stream_reload_ev.is_set():
-                                        reloaded = True
-                                    break
+                                ev = await fast_stream.read_event()
                                 if stream_reload_ev.is_set():
                                     reloaded = True
                                     break
-                                if executing_action or human_paused:
+                                if ev.get("type") == "unavailable":
+                                    continue
+                                if (executing_action and not is_game) or human_paused:
                                     continue
                                 now_m = time.monotonic()
                                 # Scene sampling must not wait behind a slow action response.
@@ -977,6 +1130,15 @@ class FullDuplexRunner:
                                 if awaiting_post_action_frame and control_mode != "game":
                                     if now_m < post_action_min_ts:
                                         continue
+                                    # An old cached JPEG is not evidence of a post-action state.
+                                    if media.sent or (ev_type == "skip" and now_m >= post_action_fallback_ts):
+                                        ev = await fast_stream.fresh_frame(secrets.token_hex(8))
+                                        if ev.get("type") != "frame":
+                                            continue
+                                        if executing_action or human_paused or self._stop_flag or stream_reload_ev.is_set():
+                                            continue
+                                        ev_type = "frame"
+                                        rec["last_fresh_frame"] = {"step":step_count, "seq":ev.get("seq"), "ts_ms":ev.get("ts_ms")}
                                     if ev_type == "frame":
                                         b64 = str(ev.get("data") or "")
                                         if b64:
@@ -991,16 +1153,7 @@ class FullDuplexRunner:
                                             force_next_frame.clear()
                                             in_flight_infer = True
                                             infer_sent_at = now_m
-                                            await _send_binary_jpeg(raw_jpeg, seq, force_infer=True)
-                                    elif now_m >= post_action_fallback_ts and latest_frame["b64"]:
-                                        seq += 1
-                                        awaiting_post_action_frame = False
-                                        force_next_frame.clear()
-                                        raw_jpeg = base64.b64decode(latest_frame["b64"])
-                                        stats["sent"] += 1
-                                        in_flight_infer = True
-                                        infer_sent_at = now_m
-                                        await _send_binary_jpeg(raw_jpeg, seq, force_infer=True)
+                                            await _send_binary_jpeg(raw_jpeg, seq, ev, force_infer=True)
                                     else:
                                         stats["skipped"] += 1
                                         continue
@@ -1024,15 +1177,16 @@ class FullDuplexRunner:
                                             force_next_frame.clear()
                                         in_flight_infer = True
                                         infer_sent_at = now_m
-                                        await _send_binary_jpeg(raw_jpeg, seq, force_infer=want_force)
+                                        await _send_binary_jpeg(raw_jpeg, seq, ev, force_infer=want_force)
                                 elif ev_type == "skip" and want_force and latest_frame["b64"]:
                                     seq += 1
                                     force_next_frame.clear()
+                                    ev.update(crop=fast_stream.crop, source=fast_stream.source)
                                     raw_jpeg = base64.b64decode(latest_frame["b64"])
                                     stats["sent"] += 1
                                     in_flight_infer = True
                                     infer_sent_at = now_m
-                                    await _send_binary_jpeg(raw_jpeg, seq, force_infer=True)
+                                    await _send_binary_jpeg(raw_jpeg, seq, ev, force_infer=True)
                                 saved = int(round((stats["skipped"] / max(1, stats["captured"])) * 100))
                                 await on_event({"phase": "duplex_stats", "fps": cur_fps, "control_mode": control_mode, **stats, "saved_pct": saved})
                         finally:
@@ -1041,44 +1195,6 @@ class FullDuplexRunner:
                             return
                         if not reloaded:
                             break
-
-                    # 兜底：若 ScreenCaptureKit 不可用，回落 screencapture 二进制推流
-                    prev_raw = b""
-                    last_key_at = 0.0
-                    interval = 1.0 / fps
-                    while not self._stop_flag and not ws.closed and self.app.get("computer_use_enabled"):
-                        t0 = time.monotonic()
-                        b64, mime = await computer_use.capture_screen_local(max_dim=960)
-                        if b64:
-                            stats["captured"] += 1
-                            raw_jpeg = base64.b64decode(b64)
-                            latest_frame["b64"] = b64
-                            latest_frame["mime"] = mime
-                            diff = _temporal_diff_ratio(prev_raw, raw_jpeg)
-                            now = time.monotonic()
-                            want_force = force_next_frame.is_set()
-                            is_key = (not prev_raw) or (now - last_key_at >= 6.0)
-                            if want_force or is_key or diff >= 0.015:
-                                seq += 1
-                                prev_raw = raw_jpeg
-                                if is_key:
-                                    last_key_at = now
-                                if want_force:
-                                    force_next_frame.clear()
-                                stats["sent"] += 1
-                                stats["bytes_kb"] += len(raw_jpeg) // 1024
-                                await _send_binary_jpeg(raw_jpeg, seq, force_infer=want_force)
-                            else:
-                                stats["skipped"] += 1
-                            saved = int(round((stats["skipped"] / max(1, stats["captured"])) * 100))
-                            await on_event({"phase": "duplex_stats", "fps": fps, **stats, "saved_pct": saved})
-                        dt = time.monotonic() - t0
-                        await asyncio.sleep(max(0.05, interval - dt))
-
-                async def watch_resume_loop():
-                    while not self._stop_flag and not ws.closed:
-                        note = await self._resume_q.get()
-                        await _resume_from_human(ws, note)
 
                 async def check_startup():
                     nonlocal final_status, final_summary
@@ -1089,6 +1205,8 @@ class FullDuplexRunner:
                         if ws.closed or self._stop_flag or first_reply.is_set() or human_paused:
                             return
                         final_status = "failed"
+                        if resume_note:
+                            _handoff(rec, "resume_timeout")
                         if not first_frame.is_set():
                             final_summary = "8 秒内未发出首帧。请检查启动程序的录屏权限及屏幕采集，再重新启动。"
                         else:
@@ -1097,7 +1215,6 @@ class FullDuplexRunner:
 
                 startup_task = asyncio.create_task(check_startup())
                 vid_task = asyncio.create_task(push_video_loop())
-                resume_task = asyncio.create_task(watch_resume_loop())
                 try:
                     async for msg in ws:
                         if self._stop_flag or not self.app.get("computer_use_enabled"):
@@ -1109,7 +1226,40 @@ class FullDuplexRunner:
                         d = json.loads(msg.data)
                         if not self._steer_q.empty() or d.get("goal_version", rec.get("goal_version", 1)) != rec.get("goal_version", 1):
                             continue
+                        if human_paused:
+                            continue
                         kind = d.get("type")
+                        if resume_note and not first_frame.is_set() and kind in ("action", "action.emit", "task.done"):
+                            continue
+                        if kind in ("action", "action.emit", "task.done"):
+                            candidate = d.get("action")
+                            if isinstance(candidate, dict):
+                                candidate = candidate.get("action") or candidate.get("type")
+                            if kind == "task.done" or candidate == "done":
+                                if media.sent and awaiting_post_action_frame:
+                                    continue
+                                hist = cu_state.current_history(rec)
+                                prior = rec.get("prior_state")
+                                if prior and prior.get("window"):
+                                    focus = await computer_use.observe_focus(prior["window"])
+                                    prior["current"] = focus.get("reference_state", "未知")
+                                no_effect = not hist or hist[-1].get("effect") in ("unchanged", "failed", "skipped", "pending")
+                                check_original = (prior and prior.get("app") and prior["app"] in rec["goal"]
+                                                  and prior.get("observed") == "已最小化"
+                                                  and any(w in rec["goal"].lower() for w in ("恢复", "还原", "切回", "restore")))
+                                still_hidden = check_original and prior.get("current") in ("已最小化", "未最小化，非前台")
+                                if check_original and prior.get("current") == "位于前台":
+                                    no_effect = False
+                                if prior and (still_hidden or no_effect):
+                                    if completion_rechecks >= 1:
+                                        final_status, final_summary = "failed", "未核实目标状态，不能确认操作成功。"
+                                        break
+                                    completion_rechecks += 1
+                                    hint = f"本机核实：{prior.get('app','')} 原窗口状态为 {prior.get('current','未知')}。尚未确认完成，请根据目标重新判断，勿重复无效操作。"
+                                    in_flight_infer = False
+                                    await _sync_system1_context(ws, hint)
+                                    force_next_frame.set()
+                                    continue
                         if kind in ("ready", "session.ready"):
                             server_model = str(d.get("model") or server_model)
                             await on_event({"phase": "duplex_ready", "model": f"{server_model} (H20 Binary WSS)"})
@@ -1127,7 +1277,6 @@ class FullDuplexRunner:
                                 "planner": d.get("planner", ""),
                             })
                         elif kind in ("action", "action.emit"):
-                            first_reply.set()
                             in_flight_infer = False
                             if human_paused or executing_action:
                                 continue
@@ -1137,14 +1286,49 @@ class FullDuplexRunner:
                             raw_act = d.get("action") if isinstance(d.get("action"), dict) else d
                             norm = _normalize_h20_action(raw_act)
                             act = norm["action"]
+                            if not first_reply.is_set() and (not resume_note or act != "wait"):
+                                first_reply.set()
+                                if resume_note and act not in ("need_human", "fail"):
+                                    _handoff(rec, "first_reply")
+                                    await hud.update("快脑已响应，继续执行")
+                                    await on_event({"phase":"human_resumed", "task_id":sid, "note":resume_note})
                             action_epoch = gate.epoch
-                            if gate.epoch and (sent_epoch != gate.epoch or (isinstance(d.get("frame_seq"), int) and d["frame_seq"] < mode_seq)):
+                            sent_at = frame_times.get(d["frame_seq"]) if isinstance(d.get("frame_seq"), int) else None
+                            frame_age = round((time.monotonic()-sent_at)*1000) if sent_at is not None else None
+                            if time.monotonic() < loading.until or resumed_generation != loading.generation:
+                                await _skip(d, act, "waiting")
+                                continue
+                            if (gate.epoch or loading.generation) and (sent_epoch != gate.epoch or (isinstance(d.get("frame_seq"), int) and d["frame_seq"] < mode_seq)):
                                 await _skip(d, act, "stale_scene")
                                 force_next_frame.set()
                                 continue
                             if gate.pending_exit and act in KEY_ACTIONS:
                                 await _skip(d, act, "checking_scene")
                                 force_next_frame.set()
+                                continue
+                            zoom_request = cu_zoom.request(raw_act)
+                            if zoom_request is not None:
+                                if control_mode != "office" or gate.pending_exit:
+                                    await _skip(d, act, "zoom_unavailable")
+                                    continue
+                                async with action_exec_lock:
+                                    if action_epoch != gate.epoch or human_paused or self._stop_flag:
+                                        continue
+                                    executing_action = True
+                                    try:
+                                        async def observer(frame):
+                                            return await cu_zoom.inspect(own_http, url, headers, frame, rec["goal"])
+                                        detail_frame, hint = await zoom.look(zoom_request, rec, step_count, on_event, observer)
+                                        if self._stop_flag or ws.closed or not self._steer_q.empty():
+                                            continue
+                                        await ws.send_json({"type":"action_ack", "seq":d.get("seq", step_count),
+                                            "action_id":d.get("action_id",""), "action":act, "executed":False,
+                                            "goal_version":rec.get("goal_version",1), "ok":bool(detail_frame),
+                                            "effect":"observed" if detail_frame else "unavailable"})
+                                        await ws.send_json(dict(type="interrupt", hint=hint, text=hint, instruction=hint))
+                                    finally:
+                                        executing_action = False
+                                        force_next_frame.set()
                                 continue
                             if act in ("need_human", "fail"):
                                 await _enter_human_pause(ws, norm.get("summary") or norm.get("thought") or "AI 遇到阻碍暂停等待你的指示（可直接开口说话指导或点击继续）。")
@@ -1158,19 +1342,34 @@ class FullDuplexRunner:
                                 continue
                             if act == "wait":
                                 if control_mode == "game":
-                                    await pad.release()
-                                await asyncio.sleep(0.4)
-                                force_next_frame.set()
+                                    # Video is already streaming. Never stall the receiver or renew a key here.
+                                    if not pad.platform:
+                                        await pad.release()
+                                    rec["game_waits"] = rec.get("game_waits", 0) + 1
+                                    await ws.send_json(dict(type="action_ack", seq=d.get("seq",step_count),
+                                        action_id=d.get("action_id",""), action=act, ok=True, executed=False,
+                                        goal_version=rec.get("goal_version",1), effect="observed", **pad.status()))
+                                else:
+                                    await asyncio.sleep(0.4)
+                                    force_next_frame.set()
                                 continue
 
-                            # 若 System 2 判定正在下载/安装/渲染，在等待窗口内直接抑制快脑动作，防止狂点
                             now_m = time.monotonic()
-                            if now_m < pause_until:
-                                await _skip(d, act, "waiting")
-                                await asyncio.sleep(min(1.0, pause_until - now_m))
-                                force_next_frame.set()
+                            media_intent = media.classify(norm) if control_mode == "office" else ""
+                            if media_intent == "block":
+                                media.blocked += 1
+                                rec["blocked_media_repeats"] = media.blocked
+                                await _skip(d, act, "media_toggle_already_sent")
+                                if media.blocked >= 3:
+                                    final_status, final_summary = "stopped", "已阻止重复切换，未能确认暂停状态。"
+                                    break
+                                hint = "已执行过一次操作，重复切换已拦截。请只核实最新画面，无法确认则交还用户。"
+                                await ws.send_json(dict(type="interrupt", hint=hint, text=hint, instruction=hint))
+                                if not awaiting_post_action_frame:
+                                    force_next_frame.set()
                                 continue
-
+                            if media_intent == "toggle" and act == "double_click":
+                                norm["action"] = act = "click"
                             # 防下载按钮/同一坐标被 250ms 快脑连点 10 次：若该坐标刚被冷却拦截，直接跳过点击并等慢脑复盘
                             if act == "click" and norm.get("x") is not None and norm.get("y") is not None and blocked_click_spot is not None:
                                 bx, by, bexp = blocked_click_spot
@@ -1195,22 +1394,15 @@ class FullDuplexRunner:
                                 force_next_frame.set()
                                 continue
 
-                            # 游戏极速模式裁剪窗口坐标映射：把裁剪画面 0~1000 坐标精准还原为全屏 0~1000 坐标
-                            if control_mode == "game" and game_crop is not None:
-                                cx1, cy1, cx2, cy2 = game_crop
-                                cw, ch = (cx2 - cx1), (cy2 - cy1)
-                                if norm.get("x") is not None and norm.get("y") is not None:
-                                    try:
-                                        norm["x"] = cx1 + (float(norm["x"]) / 1000.0) * cw
-                                        norm["y"] = cy1 + (float(norm["y"]) / 1000.0) * ch
-                                    except (TypeError, ValueError):
-                                        pass
-                                if norm.get("x2") is not None and norm.get("y2") is not None:
-                                    try:
-                                        norm["x2"] = cx1 + (float(norm["x2"]) / 1000.0) * cw
-                                        norm["y2"] = cy1 + (float(norm["y2"]) / 1000.0) * ch
-                                    except (TypeError, ValueError):
-                                        pass
+                            # The action belongs to a specific sent frame, even after a backend change.
+                            if control_mode == "game" and any(k in norm for k in ("x", "x2")):
+                                seq_id = d.get("frame_seq")
+                                if seq_id is None:
+                                    seq_id = next(reversed(frame_crops), None)
+                                if not isinstance(seq_id, int) or seq_id not in frame_crops:
+                                    await _skip(d, act, "stale_frame")
+                                    continue
+                                _map_crop(norm, frame_crops[seq_id])
 
                             # 防网页按钮加载中连点两下导致“复制2份/双开笔记本”：仅办公模式生效，游戏模式零防抖！
                             if control_mode != "game" and act == "click" and norm.get("x") is not None and norm.get("y") is not None:
@@ -1222,6 +1414,9 @@ class FullDuplexRunner:
                                     continue
 
                             async with action_exec_lock:
+                                if time.monotonic() < loading.until or resumed_generation != loading.generation:
+                                    await _skip(d, act, "waiting")
+                                    continue
                                 if action_epoch != gate.epoch or self._stop_flag or human_paused or (batch_done_at and (time.monotonic() - batch_done_at) < 0.55):
                                     continue
                                 step_count += 1
@@ -1259,6 +1454,8 @@ class FullDuplexRunner:
                                         norm["action"] = "hotkey"
                                         act = "hotkey"
                                         norm["keys"] = ""
+                                    if control_mode == "office" and not before and act in ("click", "double_click", "hotkey", "open_app", "open_url"):
+                                        before = await computer_use.observe_focus()
                                     game_key = control_mode == "game" and act in KEY_ACTIONS
                                     if game_key:
                                         is_game_dir = True
@@ -1274,7 +1471,7 @@ class FullDuplexRunner:
                                     else:
                                         if held_keys and act in ("click","type","open_app","open_url"):
                                             await pad.release()
-                                        res, loc_tag, exec_args = await self._execute_local_action(norm, latest_frame["b64"], hud)
+                                        res, loc_tag, exec_args = await self._execute_local_action(norm, latest_frame["b64"], hud, game_crop)
                                     # 仅在真正执行成功后才更新 held_keys，绝不把失败的 key_down 写进 held_keys 误导模型！
                                     if res.get("ok"):
                                         if act == "type":
@@ -1290,6 +1487,8 @@ class FullDuplexRunner:
                                                 held_keys.discard(clean_k)
                                                 held_keys.discard("spacebar")
                                     ex_ms = int((time.monotonic() - t_ex) * 1000)
+                                    if control_mode == "office" and res.get("ok") and not res.get("skipped"):
+                                        media.record(norm, media_intent)
                                     if res.get("ok") and dedup_val:
                                         last_action_dedup = (act, dedup_val, time.monotonic())
                                     # 先发 action_ack 再放开推流锁，确保 H20 永远先收到回执再收到动作后的新帧！
@@ -1315,7 +1514,7 @@ class FullDuplexRunner:
                                         force_next_frame.set()
                                     else:
                                         t_done = time.monotonic()
-                                        post_action_min_ts = t_done + 0.045
+                                        post_action_min_ts = t_done + (0.30 if media.sent else 0.045)
                                         post_action_fallback_ts = t_done + (0.35 if act in ("open_app", "open_url") else 0.18)
                                         awaiting_post_action_frame = True
                                         force_next_frame.clear()
@@ -1337,6 +1536,9 @@ class FullDuplexRunner:
                             cu_state.append_step(rec, {
                                 "step": step_count,
                                 "action": act,
+                                "ts": time.time(), "frame_seq": d.get("frame_seq"), "frame_age_ms": frame_age,
+                                "click_xy": [exec_args.get("x"), exec_args.get("y")] if act in ("click","double_click","right_click") else None,
+                                "click_px": [res.get("px"), res.get("py")] if "px" in res else None,
                                 "brief": brief[:60],
                                 "effect": "skipped" if res.get("skipped") else "pending" if res.get("ok") else "failed",
                                 "mode": control_mode, "plan_ms": plan_ms,
@@ -1370,6 +1572,8 @@ class FullDuplexRunner:
                             else:
                                 fail_streak = 0
 
+                            if media.sent:
+                                continue
                             if control_mode == "game":
                                 if act == "click":
                                     _spawn_supervisor(ws, "检查菜单、焦点或键位")
@@ -1424,6 +1628,8 @@ class FullDuplexRunner:
                             break
                 finally:
                     vid_task.cancel()
+                    if wake_timer:
+                        wake_timer.cancel()
                     if supervisor_task:
                         supervisor_task.cancel()
                     try:
@@ -1444,18 +1650,25 @@ class FullDuplexRunner:
                         supervisor_task.cancel()
                     startup_task.cancel()
                     vid_task.cancel()
-                    resume_task.cancel()
                     if not ws.closed:
                         try:
                             await ws.send_json({"type": "stop_task", "reason": final_summary or self._stop_reason})
                         except Exception:
                             pass
                     await asyncio.gather(
-                        startup_task, vid_task, resume_task,
+                        startup_task, vid_task,
                         *([supervisor_task] if supervisor_task else []),
                         return_exceptions=True,
                     )
 
+        if final_status == "done" and before and not self._stop_flag and self._steer_q.empty():
+            after = await computer_use.observe_focus(before.get("window", ""))
+            item = cu_state.action_state(rec, before, after)
+            if item:
+                rec["action_state"] = item
+                self.last_success = item
+                if item.get("app") and item.get("observed") == "已最小化":
+                    final_summary = f"本机确认：{item['app']} 原窗口已最小化。"
         return final_status, final_summary or "全双工连接已结束。", step_count
 
     async def _run_gemini_duplex(
@@ -1533,6 +1746,7 @@ class FullDuplexRunner:
                 latest_frame["mime"] = first_mime
                 stats["captured"] += 1
                 stats["sent"] += 1
+                cu_inputs.record(rec, "fast.gemini", first_b64)
                 await peer.video(first_b64, first_mime)
             await peer.text(f"{cu_state.format_prompt_memory(rec)}\n\n请看着实时桌面画面立刻继续执行下一步。")
 
@@ -1555,6 +1769,7 @@ class FullDuplexRunner:
                                     stats["sent"] += 1
                                     stats["bytes_kb"] += int(ev.get("bytes") or 0) // 1024
                                     stats["cap_ms"] = int(ev.get("cap_ms") or 0)
+                                    cu_inputs.record(rec, "fast.gemini", b64)
                                     await peer.video(b64, "image/jpeg")
                             saved = int(round((stats["skipped"] / max(1, stats["captured"])) * 100))
                             await on_event({"phase": "duplex_stats", "fps": fps, **stats, "saved_pct": saved})
@@ -1583,6 +1798,7 @@ class FullDuplexRunner:
                                 last_key_at = now
                             stats["sent"] += 1
                             stats["bytes_kb"] += len(raw) // 1024
+                            cu_inputs.record(rec, "fast.gemini", b64)
                             await peer.video(b64, mime)
                         else:
                             stats["skipped"] += 1
@@ -1682,6 +1898,8 @@ class FullDuplexRunner:
         held_keys: set[str] = set()
         pad = GamePad(computer_use.execute_action, held_keys)
         gate = SceneGate(rec)
+        zoom = cu_zoom.Zoom()
+        loading = LoadingWait()
         control_mode = "office"
         game_crop: tuple[float, float, float, float] | None = None
         game_controls = ""
@@ -1695,37 +1913,32 @@ class FullDuplexRunner:
         await on_event({"phase": "duplex_ready", "model": f"{model_id} (OpenRouter 快脑)"})
 
         async def _capture_loop():
+            display = await computer_use.check_status()
+            screen = (display.get("screen_width"), display.get("screen_height"))
             while not self._stop_flag and self.app.get("computer_use_enabled"):
                 stream_reload_ev.clear()
                 is_game = (control_mode == "game")
-                cur_fps = 8.0 if is_game else max(6.0, fps)
-                cur_w = 480 if is_game else 960
-                cur_q = 0.52 if is_game else 0.62
-                cur_crop = game_crop if is_game else None
-                cur_diff = 0.004 if is_game else 0.012
-                fs = computer_use.FastScreenStream(fps=cur_fps, width=cur_w, quality=cur_q, crop=cur_crop, diff_thresh=cur_diff)
-                if not await fs.start():
-                    break
+                fs = computer_use.ModeScreenStream(is_game, fps, game_crop, screen, rec)
+                cur_fps = fs.fps
                 reloaded = False
                 try:
                     while not self._stop_flag and self.app.get("computer_use_enabled"):
                         if stream_reload_ev.is_set():
                             reloaded = True
                             break
-                        ev = await fs.read_event(timeout=min(1.5, max(0.4, 2.0 / cur_fps)))
-                        if ev is None:
-                            if stream_reload_ev.is_set():
-                                reloaded = True
-                            break
+                        ev = await fs.read_event()
                         if stream_reload_ev.is_set():
                             reloaded = True
                             break
+                        if ev.get("type") == "unavailable":
+                            continue
                         stats["captured"] += 1
                         if ev.get("type") == "frame":
                             b64 = str(ev.get("data") or "")
                             if b64:
                                 latest_frame["b64"] = b64
                                 latest_frame["mime"] = "image/jpeg"
+                                latest_frame["crop"] = ev.get("crop")
                                 frame_ring.append(b64)
                                 if len(frame_ring) > 3:
                                     del frame_ring[:-3]
@@ -1789,7 +2002,10 @@ class FullDuplexRunner:
                     msw = gate.decide(control_mode, sup, sampled, time.monotonic())
                     if rec["scene_log"][-1]["stale"] and (is_gg or control_mode == "game"):
                         return
-                    if gate.pending_exit or msw:
+                    now = time.monotonic()
+                    started_wait = loading.update(sup, rec.get("goal_version", 1), now)
+                    rec["scene_log"][-1]["wait_ms"] = max(0, round((loading.until - now) * 1000))
+                    if gate.pending_exit or msw or started_wait:
                         await pad.release()
                     elif control_mode == "game":
                         pad.learn_boost(sup)
@@ -1827,7 +2043,7 @@ class FullDuplexRunner:
                         game_controls = ""
                         stream_reload_ev.set()
                         await hud.show_ai_say("💼 DeepSeek 快脑已切回办公模式（960px 全屏）")
-                    if directive:
+                    if directive and sup.get("scene") != "loading" and sup.get("decision") != "wait":
                         steer_notes.append(f"慢脑指导：{directive}")
                         if len(steer_notes) > 3:
                             del steer_notes[:-3]
@@ -1843,6 +2059,7 @@ class FullDuplexRunner:
 
             supervisor_task = asyncio.create_task(_bg())
 
+        zoom_view = None
         cap_task = asyncio.create_task(_capture_loop())
         resume_task = asyncio.create_task(_resume_loop())
         try:
@@ -1851,14 +2068,16 @@ class FullDuplexRunner:
                     if human_paused:
                         await asyncio.sleep(0.25)
                         continue
-                    if not latest_frame["b64"]:
+                    if not latest_frame["b64"] or (control_mode == "game" and pad.platform):
                         try:
                             await asyncio.wait_for(frame_ready.wait(), timeout=3.0)
                         except asyncio.TimeoutError:
                             continue
                     frame_ready.clear()
                     request_epoch = gate.epoch
-                    if not latest_frame["b64"] or gate.pending_exit:
+                    request_crop = latest_frame.get("crop")
+                    request_generation = loading.generation
+                    if not latest_frame["b64"] or gate.pending_exit or time.monotonic() < loading.until:
                         await asyncio.sleep(.08)
                         continue
 
@@ -1874,15 +2093,24 @@ class FullDuplexRunner:
                     else:
                         sys_p = (
                             "你是 macOS 桌面全双工操作快脑。严格只输出一个 JSON 对象：\n"
-                            "{\"action\":\"click|double_click|right_click|type|hotkey|scroll|drag|key_down|key_up|open_app|open_url|wait|need_human|done\","
+                            "{\"action\":\"click|double_click|right_click|type|hotkey|scroll|drag|key_down|key_up|open_app|open_url|zoom|wait|need_human|done\","
                             "\"x\":500,\"y\":500,\"x2\":0,\"y2\":0,\"text\":\"\",\"keys\":\"\",\"press_enter\":false,\"reason\":\"20字内\"}\n"
                             "规则：坐标 0~1000；macOS 快捷键用 cmd+l/cmd+t/cmd+w/cmd+a/cmd+c/cmd+v/cmd+m/cmd+s；输入框点一次即聚焦勿连点；关闭标签页只关1个。"
                         )
                         u_txt = f"{cu_state.format_system1_context(rec)}\n已按住键：{held_str}\n{steer_str}"
                         imgs = [latest_frame["b64"]]
 
+                    if control_mode == "office":
+                        sys_p += cu_zoom.PROMPT
+                        if zoom_view and zoom_view[:2] == (request_epoch, request_generation):
+                            _, _, crop, hint = zoom_view
+                            u_txt += "\n第一张为全屏。" + hint
+                            if crop:
+                                imgs.append(crop["data"])
+                    zoom_view = None
                     content: list[dict[str, Any]] = [{"type": "text", "text": u_txt}]
-                    for im in imgs:
+                    for pos, im in enumerate(imgs):
+                        cu_inputs.record(rec, "fast.deepseek", im, position=pos, count=len(imgs), mode=control_mode)
                         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{im}", "detail": "low" if control_mode == "game" else "auto"}})
 
                     t0 = time.monotonic()
@@ -1912,7 +2140,7 @@ class FullDuplexRunner:
                         break
 
                     plan_ms = int((time.monotonic() - t0) * 1000)
-                    if request_epoch != gate.epoch or gate.pending_exit:
+                    if request_epoch != gate.epoch or gate.pending_exit or request_generation != loading.generation:
                         continue
                     raw_txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                     parsed = cu_supervisor._extract_json(raw_txt)
@@ -1921,6 +2149,13 @@ class FullDuplexRunner:
                         continue
 
                     act = str(parsed.get("action") or "").strip().lower()
+                    zoom_request = cu_zoom.request(parsed)
+                    if zoom_request is not None:
+                        if control_mode == "office":
+                            crop, hint = await zoom.look(zoom_request, rec, step_count, on_event)
+                            zoom_view = (request_epoch, request_generation, crop, hint)
+                            frame_ready.set()
+                        continue
                     if act == "done":
                         final_status = "done"
                         final_summary = str(parsed.get("summary") or parsed.get("reason") or "DeepSeek V4.1 Flash 任务已完成。")
@@ -1933,8 +2168,12 @@ class FullDuplexRunner:
                         await on_event({"phase": "need_human", "task_id": sid, "step": step_count, "message": msg_t})
                         continue
                     if act == "wait":
-                        await pad.release()
-                        await asyncio.sleep(0.35)
+                        if control_mode == "game" and pad.platform:
+                            rec["game_waits"] = rec.get("game_waits", 0) + 1
+                            frame_ready.clear()
+                        else:
+                            await pad.release()
+                            await asyncio.sleep(0.35)
                         continue
 
                     # 归一化动作与裁剪坐标映射
@@ -1948,11 +2187,8 @@ class FullDuplexRunner:
                             norm[k] = parsed[k]
                     if isinstance(norm.get("keys"), list):
                         norm["keys"] = "+".join(str(k).strip().lower() for k in norm["keys"] if str(k).strip())
-                    if control_mode == "game" and game_crop is not None:
-                        cx1, cy1, cx2, cy2 = game_crop
-                        if norm.get("x") is not None and norm.get("y") is not None:
-                            norm["x"] = cx1 + (float(norm["x"]) / 1000.0) * (cx2 - cx1)
-                            norm["y"] = cy1 + (float(norm["y"]) / 1000.0) * (cy2 - cy1)
+                    if control_mode == "game":
+                        _map_crop(norm, request_crop)
                     clean_k = str(norm.get("keys") or "").strip().lower()
                     step_count += 1
                     if max_steps > 0 and step_count > max_steps:
@@ -1963,7 +2199,7 @@ class FullDuplexRunner:
                     brief = norm["target"] or str(norm.get("keys") or norm.get("text") or f"{norm.get('x')},{norm.get('y')}")
                     await hud.update(f"⚡ DeepSeek快脑 [第 {step_count} 步 · {plan_ms}ms] · {act} {brief[:20]}")
                     t_ex = time.monotonic()
-                    if request_epoch != gate.epoch or gate.pending_exit:
+                    if request_epoch != gate.epoch or gate.pending_exit or request_generation != loading.generation:
                         continue
                     game_key = control_mode == "game" and act in KEY_ACTIONS
                     if game_key:
@@ -1971,7 +2207,7 @@ class FullDuplexRunner:
                     else:
                         if held_keys and act in ("click","type","open_app","open_url"):
                             await pad.release()
-                        res, loc_tag, exec_args = await self._execute_local_action(norm, latest_frame["b64"], hud)
+                        res, loc_tag, exec_args = await self._execute_local_action(norm, latest_frame["b64"], hud, request_crop)
                     ex_ms = int((time.monotonic() - t_ex) * 1000)
                     if res.get("ok") and not game_key:
                         if act == "key_down" and clean_k:

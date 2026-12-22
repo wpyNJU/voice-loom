@@ -118,7 +118,7 @@ class VoiceTests(IsolatedAsyncioTestCase):
         ws.__aiter__.return_value = [msg(type="task.done", goal_version=0),act,act,msg(type="task.done")]
         rec = state.create_task("输入文字")
         rec["draft"] = "不相关的旧文"
-        status, _, steps = await self.runner._run_self_hosted(rec,"ws://127.0.0.1","",2,10,self.hud,self.events)
+        status, _, steps = await self.runner._run_self_hosted(rec,"ws://127.0.0.1:9999","",2,10,self.hud,self.events)
         self.assertEqual((status,steps),("done",1))
         self.assertEqual(self.execute.call_args.args[0]["text"],text)
         acks = [c.args[0] for c in ws.send_json.call_args_list if c.args[0]["type"]=="action_ack"]
@@ -152,3 +152,65 @@ class VoiceTests(IsolatedAsyncioTestCase):
         await asyncio.gather(self.runner._task, return_exceptions=True)
         self.assertFalse(self.runner.active)
         self.execute.assert_not_called()
+
+
+class PreviousStateTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(state, "TASKS_DIR", Path(tmp)))
+        self.r = state.create_task("最小化当前窗口")
+        self.r.update(status="done", history=[dict(action="hotkey", brief="cmd+m", effect="changed_unverified")])
+        self.item = state.action_state(self.r, dict(app="Safari", window="abc"),
+                                       dict(app="Finder", reference_state="已最小化"))
+        self.r["action_state"] = self.item
+        state.save_task(self.r)
+
+    def test_followup(self):
+        goal = "恢复刚才最小化的页面"
+        rec = dict(goal=goal, prior_state=state.related_state(None, goal))
+        for context in (state.format_system1_context(rec), state.format_prompt_memory(rec)):
+            self.assertIn("Safari", context)
+            self.assertIn("cmd+m", context)
+            self.assertIn("已最小化", context)
+        self.assertIsNone(state.related_state(self.item, "打开网易云"))
+        self.assertIsNone(state.related_state(dict(self.item, ts=0), goal))
+
+    def test_bad_completion(self):
+        for history in ([], [dict(action="click",effect="unchanged")], [dict(action="type",effect="changed_unverified")]):
+            self.assertIsNone(state.action_state(dict(self.r,history=history), {}, {}))
+
+    async def test_false_done(self):
+        self.enterContext(patch.object(engine.computer_use, "check_status", AsyncMock(return_value={})))
+        self.enterContext(patch.object(engine.computer_use, "observe_focus", AsyncMock(return_value={"reference_state":"已最小化"})))
+        stream = self.enterContext(patch.object(engine.computer_use,"FastScreenStream"))
+        stream.return_value.start = AsyncMock(return_value=False)
+        client = self.enterContext(patch.object(aiohttp, "ClientSession"))
+        ws = MagicMock(closed=False, send_json=AsyncMock(), send_bytes=AsyncMock())
+        client.return_value.__aenter__.return_value = MagicMock()
+        client.return_value.__aenter__.return_value.ws_connect.return_value.__aenter__.return_value = ws
+        ws.__aiter__.return_value = [SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(x))
+            for x in [dict(type="action",action="done"),dict(type="task.done")]]
+        rec = state.create_task("恢复刚才的窗口")
+        rec["prior_state"] = self.item
+        runner = engine.FullDuplexRunner({"http":None,"computer_use_enabled":True},{})
+        status, _, steps = await runner._run_self_hosted(rec,"ws://127.0.0.1:9999","",2,10,AsyncMock(),AsyncMock())
+        self.assertEqual((status,steps), ("failed",0))
+        prompts = [x.args[0]["goal"] for x in ws.send_json.call_args_list if x.args[0]["type"]=="start_task"]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Safari", prompts[-1])
+
+    async def test_contradictory_model_summary(self):
+        item = dict(self.item, app="ChatGPT", after_app="ChatGPT")
+        http = MagicMock()
+        response = http.post.return_value.__aenter__.return_value
+        response.status = 200
+        wrong = dict(intent="new_task", resolved_goal="恢复Chrome窗口", direction="点击Chrome", success="Chrome可见")
+        response.json.return_value = {"choices":[{"message":{"content":json.dumps(wrong)}}]}
+        result = await slow.resolve_voice_intent(http,"我让你恢复刚才最小化的页面。",
+            recent_dialogue=[dict(role="system",summary="Chrome已最小化")], prior_state=item, aliyun_key="mock")
+        self.assertIn("ChatGPT", http.post.call_args.kwargs["json"]["messages"][1]["content"])
+        self.assertIn("ChatGPT", result["resolved_goal"])
+        self.assertNotIn("Chrome", str(result))
+        self.assertEqual(result["direction"], "")
+        self.assertEqual(state.ground_reference(wrong.copy(),item,"恢复Chrome窗口"), wrong)
+        self.assertFalse(state.window_reference(item,"恢复窗口然后删除文件"))

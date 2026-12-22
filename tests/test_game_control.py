@@ -72,7 +72,35 @@ class Controls(IsolatedAsyncioTestCase):
         await self.pad.apply(dict(action="hotkey",keys="up"))
         self.now += .15
         await self.pad.tick()
+        self.assertEqual(self.pad.held, {"right","up"})
+        self.now += .15
+        await self.pad.tick()
         self.assertEqual(self.pad.held, {"right"})
+
+    async def test_platform_long_press_and_reverse(self):
+        self.pad.configure({}, "超级玛丽")
+        await self.pad.apply(dict(action="key_down", keys="arrowright"))
+        self.now += 1.7
+        await self.pad.tick()
+        self.assertEqual(self.pad.held, {"right"})
+        await self.pad.apply(dict(action="key_hold",keys="right+space",duration_ms=350))
+        self.now += .36
+        await self.pad.tick()
+        self.assertEqual(self.pad.held, {"right"})
+        await self.pad.apply(dict(action="key_down",keys="left"))
+        self.assertEqual(self.pad.held, {"left"})
+        await self.pad.apply(dict(action="key_up",keys="left"))
+        self.assertFalse(self.pad.held)
+
+    async def test_platform_renewal_has_deadline(self):
+        self.pad.configure({"game_type":"platform"}, "")
+        await self.pad.apply(dict(action="key_down", keys="right"))
+        self.now += 2.9
+        await self.pad.apply(dict(action="key_down", keys="right",duration_ms=20000))
+        self.assertEqual(self.execute.await_count,1)
+        self.now += 3.01
+        await self.pad.tick()
+        self.assertFalse(self.pad.held)
 
     async def test_no_delayed_keys_on_disconnect(self):
         await self.pad.apply(dict(action="drive", throttle=1, boost=True))
@@ -99,7 +127,8 @@ class Transitions(TestCase):
 
     def test_stale(self):
         d = dict(scene="playing",confidence=.99,evidence="赛道")
-        self.assertIsNone(self.g.decide("office",d,1,5))
+        self.assertEqual(self.g.decide("office",d,1,10.9), "game")
+        self.assertIsNone(self.g.decide("game",dict(d,scene="menu"),11,21.1))
         self.assertTrue(self.g.rec["scene_log"][-1]["stale"])
 
     def test_confirm(self):
@@ -110,9 +139,15 @@ class Transitions(TestCase):
 
 class StreamTest(IsolatedAsyncioTestCase):
     async def test_h20_scene_and_control(self):
+        await self.run_stream(False)
+
+    async def test_platform_wait_preserves_direction(self):
+        await self.run_stream(True)
+
+    async def run_stream(self, platform):
         tmp = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(engine.cu_state, "TASKS_DIR", Path(tmp)))
-        rec = engine.cu_state.create_task("玩赛车游戏")
+        rec = engine.cu_state.create_task("超级玛丽" if platform else "玩赛车游戏")
         self.enterContext(patch.object(engine.computer_use,"check_status",AsyncMock(return_value={})))
         execute = self.enterContext(patch.object(engine.computer_use,"execute_action",AsyncMock(return_value={"ok":True})))
         class Stream:
@@ -124,7 +159,7 @@ class StreamTest(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(engine.computer_use, "FastScreenStream", return_value=Stream()))
         observations = iter(["menu","playing","results"])
         async def supervise(*args,**kwargs):
-            return dict(scene=next(observations, "results"), game_type="racing", confidence=.98,
+            return dict(scene=next(observations, "results"), game_type="platform" if platform else "racing", confidence=.98,
                         evidence="test", decision="continue", controls={"boost":"space"})
         self.enterContext(patch.object(engine.cu_supervisor,"supervise_task",supervise))
         client = self.enterContext(patch.object(aiohttp,"ClientSession"))
@@ -143,7 +178,11 @@ class StreamTest(IsolatedAsyncioTestCase):
             nonlocal sent
             if modes[-1]=="game" and not sent:
                 sent = True
-                queue.put_nowait(dict(type="action",action=dict(action="drive", throttle=1, steering=-.4)))
+                if platform:
+                    for act, keys in [("key_down","right"),("wait",""),("hotkey","space")]:
+                        queue.put_nowait(dict(type="action",action=dict(action=act,keys=keys)))
+                else:
+                    queue.put_nowait(dict(type="action",action=dict(action="drive", throttle=1, steering=-.4)))
             if len(modes)==3:
                 queue.put_nowait(dict(type="task.done"))
         async def messages():
@@ -152,10 +191,20 @@ class StreamTest(IsolatedAsyncioTestCase):
         ws.__aiter__.side_effect = messages
         ws.send_json, ws.send_bytes = send_json, send_bytes
         runner = engine.FullDuplexRunner({"http":None,"computer_use_enabled":True},{})
-        result = await asyncio.wait_for(runner._run_self_hosted(rec,"ws://127.0.0.1","",2,10,AsyncMock(),AsyncMock()), 5)
+        engine.cu_inputs.begin(rec)
+        result = await asyncio.wait_for(runner._run_self_hosted(rec,"ws://127.0.0.1:9999","",2,10,AsyncMock(),AsyncMock()), 5)
+        await engine.cu_inputs.finish(rec)
+        folder = Path(tmp) / "latest_inputs" / rec["id"]
+        events = [json.loads(line) for line in (folder/"index.jsonl").read_text().splitlines()]
+        self.assertEqual(len(events), sum(1 for e in events if e["source"] == "fast.h20"))
+        self.assertEqual({e["mode"] for e in events}, {"office", "game"})
+        self.assertEqual((folder/events[0]["file"]).read_bytes(), b"a")
         self.assertEqual(modes, ["office","game","office"])
         self.assertEqual(result[0], "done")
-        self.assertEqual(actions[0]["held_keys"], ["a","w"])
+        if platform:
+            self.assertEqual([a["held_keys"] for a in actions], [["right"],["right"],["right","space"]])
+        else:
+            self.assertEqual(actions[0]["held_keys"], ["a","w"])
         self.assertEqual(execute.await_args.args[0]["action"], "key_up")
 
 class Timing(TestCase):
@@ -171,3 +220,17 @@ class Timing(TestCase):
         pad.configure({"game_type":"racing"},"")
         pad.learn_boost({"scene":"playing","confidence":.93,"controls":{"boost":"shift"}})
         self.assertEqual(pad.bind["boost"],"shift")
+
+class LoadingTests(TestCase):
+    def test_loading_does_not_extend(self):
+        wait = engine.LoadingWait()
+        loading = dict(scene="loading", decision="continue", wait_seconds=20)
+        self.assertTrue(wait.update(loading, 1, 10))
+        self.assertFalse(wait.update(loading, 1, 12))
+        self.assertFalse(wait.update(loading, 1, 14))
+        self.assertEqual(wait.until, 13)
+        wait.update(dict(scene="menu"), 1, 15)
+        self.assertTrue(wait.update(dict(decision="wait", wait_seconds=1), 1, 16))
+        self.assertEqual(wait.until, 17)
+        wait.update(dict(scene="playing"), 1, 16.5)
+        self.assertEqual(wait.until, 0)

@@ -601,6 +601,52 @@ func restoreUserCursor(_ saved: CGPoint?) {
     }
 }
 
+// Read-only observations. IDs are local to this daemon; never export window titles.
+var observedWindows: [(String, AXUIElement)] = []
+func observeFocus(_ reference: String?) -> [String: Any] {
+    var info: [String: Any] = ["ok": true]
+    var currentID = ""
+    if let front = NSWorkspace.shared.frontmostApplication {
+        info["app"] = front.localizedName ?? ""
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        if let focus = axAttr(app, kAXFocusedWindowAttribute),
+           CFGetTypeID(focus) == AXUIElementGetTypeID() {
+            let win = focus as! AXUIElement
+            if let entry = observedWindows.first(where: { CFEqual($0.1, win) }) {
+                currentID = entry.0
+            } else {
+                currentID = String(UUID().uuidString.prefix(12))
+                observedWindows.append((currentID, win))
+                if observedWindows.count > 32 { observedWindows.removeFirst() }
+            }
+            info["window"] = currentID
+        }
+    }
+    if let ref = reference, let win = observedWindows.first(where: { $0.0 == ref })?.1 {
+        AXUIElementSetMessagingTimeout(win, 0.25)
+        if let minimized = axAttr(win, kAXMinimizedAttribute) as? Bool {
+            info["reference_state"] = minimized ? "已最小化" : (ref == currentID ? "位于前台" : "未最小化，非前台")
+        }
+    }
+    return info
+}
+
+func protectedPoint(_ point: CGPoint) -> Bool {
+    if point.x <= 44 && point.y <= 40 { return true }
+    var hit: AXUIElement?
+    let system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 0.15)
+    guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+          let element = hit else { return false }
+    let role = axString(element, kAXRoleAttribute)
+    guard role == "AXMenuItem" || role == "AXMenuBarItem" else { return false }
+    let title = axString(element, kAXTitleAttribute).lowercased()
+    let name = axString(element, kAXIdentifierAttribute).lowercased()
+    return ["睡眠", "关机", "重新启动", "注销", "sleep", "shut down", "restart", "log out", "apple", ""].contains(where: { title.hasPrefix($0) }) ||
+        ["sleep", "shutdown", "restart", "logout", "applemenu"].contains(where: { name.contains($0) })
+}
+
 func handlePayload(_ payload: Payload) -> [String: Any] {
     if payload.action == "find_ocr" {
         guard let imgPath = payload.image_path, !imgPath.isEmpty,
@@ -621,7 +667,13 @@ func handlePayload(_ payload: Payload) -> [String: Any] {
         return findInAXTree(query: q)
     }
 
+    if ["click", "double_click", "right_click", "drag", "swipe"].contains(payload.action),
+       let x = payload.x, let y = payload.y, protectedPoint(screenPoint(normX: x, normY: y).0) {
+        return ["ok": false, "error": "protected_system_menu"]
+    }
     switch payload.action {
+    case "observe_focus":
+        return observeFocus(payload.text)
     case "move":
         guard let x = payload.x, let y = payload.y else { return ["ok": false, "error": "missing_xy"] }
         let (pt, _) = screenPoint(normX: x, normY: y)

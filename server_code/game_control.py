@@ -4,8 +4,10 @@ import json
 import math
 import time
 
+GAME_SUPERVISOR_TIMEOUT = 10.0
 KEY_ACTIONS = {"hotkey", "key_down", "key_up", "key_hold", "drive"}
-GAMES = ("游戏", "赛车", "马里奥", "mario", "poki", "game", "racing", "卡丁车", "贪吃蛇", "2048", "赛道")
+PLATFORM_GAMES = ("超级玛丽", "马里奥", "马力欧", "mario", "平台跳跃")
+GAMES = (*PLATFORM_GAMES, "游戏", "赛车", "poki", "game", "racing", "卡丁车", "贪吃蛇", "2048", "赛道")
 EXITS = {"desktop", "menu", "results", "ad", "paused", "loading"}
 ALIASES = {"arrowleft":"left", "arrowright":"right", "arrowup":"up", "arrowdown":"down", "spacebar":"space"}
 ALLOWED = set("abcdefghijklmnopqrstuvwxyz0123456789") | {"up","down","left","right","shift","space","enter"}
@@ -22,6 +24,33 @@ def number(x, low, high, default):
 def key(x):
     name = str(x).strip().lower()
     return ALIASES.get(name, name)
+
+
+class LoadingWait:
+    """One bounded input pause per continuous loading episode."""
+    def __init__(self):
+        self.until = 0.0
+        self.episode = None
+        self.generation = 0
+
+    def update(self, sup, version, now):
+        scene = str(sup.get("scene") or "").lower()
+        decision = str(sup.get("decision") or "continue").lower()
+        waiting = decision == "wait" or (
+            scene == "loading" and decision in ("continue", "replan")
+            and number(sup.get("confidence"), 0, 1, .65) >= .60
+        )
+        if not waiting:
+            if scene not in ("unknown", "loading") or decision == "need_human":
+                self.episode = None
+                self.until = 0.0
+            return False
+        if self.episode == version:
+            return False
+        self.episode = version
+        self.generation += 1
+        self.until = now + number(sup.get("wait_seconds") or 3, .1, 3, 3)
+        return True
 
 
 class SceneGate:
@@ -58,7 +87,7 @@ class SceneGate:
         if "scene" not in sup and sup.get("mode_switch") in ("game","office"):
             vote = sup["mode_switch"]
             score = min(score, .7)
-        stale = now-sample > 3.5 or sample <= self.last_sample
+        stale = now-sample > GAME_SUPERVISOR_TIMEOUT or sample <= self.last_sample
         self.last_sample = max(sample, self.last_sample)
         result = None
         self.pending_exit = False
@@ -96,6 +125,7 @@ class GamePad:
         self.turn_count = 0
         self.turn_until = 0
         self.bind = {}
+        self.platform = False
         self.worker = None
         self.error = ""
 
@@ -104,6 +134,8 @@ class GamePad:
         racing = kind == "racing" or (kind == "unknown" and any(s in goal.lower() for s in ("赛车","racing","卡丁车")))
         self.bind = {}
         self.last_turn, self.turn_count, self.cooldown_until = "", 0, 0
+        self.platform = not racing and (kind == "platform" or any(
+            word in goal.lower() for word in PLATFORM_GAMES))
         if not racing:
             return
         mapping = sup.get("controls")
@@ -131,6 +163,12 @@ class GamePad:
 
     def prompt(self, goal, guide):
         base = f"[GAME MODE] 目标：{goal[:100]}。玩法：{guide[:180]}。根据连续帧判断运动，菜单或结算不要继续驾驶。"
+        if self.platform:
+            return base + (
+                '按画面确认跳跃键。持续移动用 key_down right 或 left，最长3秒，同向再次按下续时。'
+                '移动中跳跃只需另按跳跃键，保持方向。长跳用 key_hold 加 duration_ms，如确认空格跳跃时'
+                '{"action":"key_hold","keys":"space","duration_ms":350}。'
+                'wait 仅观察，不续时。停止用 key_up 指定键或 all。')
         if not self.bind:
             return base + "按本关实际键位操作，使用 key_down/key_up/hotkey/click/wait。"
         return base + "键位：" + json.dumps(self.bind, ensure_ascii=False) + (
@@ -213,9 +251,27 @@ class GamePad:
         elif not keys or not keys <= ALLOWED:
             return wanted, "unsupported_game_keys"
         if not b:
-            duration = 1.2 if act == "key_down" else number(cmd.get("duration_ms"),50,800,80)/1000
+            if not self.platform:
+                duration = 1.2 if act == "key_down" else number(cmd.get("duration_ms"),50,800,80)/1000
+                for k in keys:
+                    wanted[k] = now + duration
+                return wanted, ""
+            for left, right in (("left","right"), ("a","d")):
+                if {left, right} <= keys:
+                    return wanted, "opposite_directions"
+                if left in keys or right in keys:
+                    wanted.pop(right if left in keys else left, None)
             for k in keys:
-                wanted[k] = now+duration
+                horizontal = k in ("left","right","a","d")
+                if act == "key_down":
+                    default = 3000 if horizontal else 1200
+                elif act == "key_hold":
+                    default = 1000 if horizontal else 350
+                else:
+                    default = 250 if k in ("space","up","w") else 80
+                duration = number(cmd.get("duration_ms"), 50, 3000, default)
+                # A jump chord must never shorten a movement already being held.
+                wanted[k] = max(wanted.get(k, now), now + duration / 1000)
             return wanted, ""
         reason = ""
         if act != "drive":

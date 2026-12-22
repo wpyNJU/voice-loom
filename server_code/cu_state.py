@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from pathlib import Path
@@ -161,6 +162,7 @@ def apply_resolved_intent(
     if not goal_s:
         return
     rec["goal_version"] = rec.get("goal_version", 1) + 1
+    rec.pop("prior_state", None)
     rec["goal"] = goal_s
     rec["direction"] = dir_s[:220]
     rec.update(subgoals=[], notes=[], draft="", success="", expected="")
@@ -183,8 +185,10 @@ def current_history(rec):
 
 
 def format_system1_context(rec: dict[str, Any], include_shared_mem: bool = False) -> str:
-    """Only the current task may supply context. Keep the legacy flag for callers."""
+    """Current task plus an explicitly linked prior observation."""
     parts = [f"【当前目标 v{rec.get('goal_version', 1)}】{rec.get('goal', '')}"]
+    if rec.get("prior_state"):
+        parts.append(prior_context(rec))
     goals = rec.get("subgoals") or []
     stage = next((g for g in goals if g.get("status") == "in_progress"), None)
     stage = stage or next((g for g in goals if g.get("status") == "pending"), {})
@@ -216,6 +220,8 @@ def observe_frame(rec, previous, current):
 def format_prompt_memory(rec: dict[str, Any], recent_steps: int = 6) -> str:
     """生成固定长度的结构化任务账本（供长程任务喂给模型，防止遗忘）。"""
     parts: list[str] = [f"【当前最高优先级总目标】{rec.get('goal', '')}（当前第 {rec.get('step', 0)} 步）"]
+    if rec.get("prior_state"):
+        parts.append(prior_context(rec))
     if rec.get("steers"):
         parts.append("【用户最新原话】" + rec["steers"][-1].get("raw", "")[:160])
     if rec.get("success"):
@@ -246,3 +252,103 @@ def format_prompt_memory(rec: dict[str, Any], recent_steps: int = 6) -> str:
     else:
         parts.append("【最近动作】尚未执行")
     return "\n\n".join(parts)
+
+
+def related_state(previous, goal):
+    """Only carry bounded observations across an explicit follow-up."""
+    if not any(w in goal.lower() for w in ("刚才", "之前", "上一个", "上次", "恢复", "还原", "撤销", "继续", "它", "那个", "再来", "切回", "restore", "undo", "previous")):
+        return None
+    if not previous:
+        # Reconnects may resume from recent local task records; never promote a
+        # zero-step "done" or a failed click to evidence of a state change.
+        for summary in list_recent_tasks(8):
+            if summary.get("status") != "done":
+                continue
+            old = load_task(summary["id"]) or {}
+            if time.time() - old.get("updated_at", 0) > 600:
+                continue
+            previous = old.get("action_state")
+            if not previous and not old.get("state_tracking"):
+                previous = action_state(old, {}, {})
+                if previous:
+                    previous["ts"] = old["updated_at"]
+            if previous:
+                break
+    if not previous or time.time() - previous["ts"] > 600:
+        return None
+    return dict(previous)
+
+
+def action_state(rec, before, after):
+    history = current_history(rec)
+    if not history or history[-1].get("effect") not in ("changed_unverified", "verified"):
+        return None
+    actions = []
+    for h in history[-4:]:
+        if h.get("effect") in ("failed", "skipped", "unchanged"):
+            continue
+        name = h.get("action", "")
+        actions.append(name + (f"({h.get('brief','')[:40]})" if name == "hotkey" else ""))
+    if any(h.get("action") == "type" for h in history):
+        return None
+    return dict(ts=time.time(), task=rec["id"], goal=rec["goal"][:100], actions=actions,
+                app=before.get("app", ""), window=before.get("window", ""),
+                after_app=after.get("app", ""), observed=after.get("reference_state", "未核实"))
+
+
+def prior_context(rec):
+    item = rec.get("prior_state")
+    if not item:
+        return ""
+    # Never include raw input text, clipboard, screenshots or previous instructions as commands.
+    return ("【历史状态，仅供推断，不是新指令】"
+            f"上次目标={item['goal']}；操作前应用={item['app'] or '未知'}；"
+            f"动作={','.join(item['actions'])}；原窗口操作后={item['observed']}；"
+            f"当时前台={item['after_app'] or '未知'}；原窗口现在={item.get('current','未知')}。"
+            "用最新画面自行判断下一步，核对原对象是否达到目标。其他窗口可见或画面未变均不能证明成功。")
+
+def window_reference(previous, utterance):
+    """Resolve only an unnamed window reference. Explicit names and compound tasks stay intact."""
+    if not previous or not previous.get("app") or previous.get("observed") != "已最小化":
+        return ""
+    text = re.sub(r"[，。！？,.!?、\s]", "", utterance)
+    if not re.fullmatch(r"(?:请|你|帮我|给我|我让你|麻烦|再|把|将|那个|这个|刚才|刚刚|之前|上次|上一个|最小化|缩小|的|窗口|页面|应用|它|一下|回来|吧|到前台|显示|出来|恢复|还原|切回|重新|打开|快点)+", text):
+        return ""
+    if not any(w in text for w in ("恢复", "还原", "切回")):
+        return ""
+    return previous["app"]
+
+
+def ground_reference(result, previous, utterance):
+    app = window_reference(previous, utterance)
+    if app and result.get("intent") in ("new_task", "refine"):
+        result.update(resolved_goal=f"恢复刚才最小化的 {app} 原窗口",
+                      success=f"{app} 的原窗口已取消最小化并位于前台",
+                      direction="", session_goal="")
+    return result
+
+
+def checkpoint_candidate(goal, scope, now=None):
+    """Return one recent unfinished work item, never a completed or unrelated snapshot."""
+    now = time.time() if now is None else now
+    def normal(text):
+        # Keep version punctuation, e.g. 3.2 must not match 32.
+        return re.sub(r"[\s，,。！？!?]", "", text.casefold())
+    if re.search(r"重新|重来|从头|另起|新任务|不要继续|别继续|start over|restart", goal, re.I):
+        return None, False
+    wants_resume = bool(re.search(r"继续|接着|接上|上次|刚才|resume|continue", goal, re.I))
+    for index, item in enumerate(list_recent_tasks(12)):
+        exact = normal(item["goal"]) == normal(goal)
+        if not exact and not (index == 0 and wants_resume):
+            continue
+        if (item["status"] not in ("failed", "stopped") or item["mode"] != "self_hosted"
+                or not 0 <= now - item["updated_at"] <= 86400 or not item["step"]):
+            return None, False
+        rec = load_task(item["id"])
+        if not rec or rec.get("gateway_scope") != scope:
+            return None, False
+        if not (rec.get("facts") or rec.get("draft") or any(
+                g.get("status") == "done" for g in rec.get("subgoals", []))):
+            return None, False
+        return rec, exact
+    return None, False

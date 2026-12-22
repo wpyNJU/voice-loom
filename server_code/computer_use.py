@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -139,15 +140,34 @@ class FastScreenStream:
             self._proc = None
             return False
 
+    async def fresh_frame(self, marker: str):
+        proc = self._proc
+        if not proc or not proc.stdin or proc.returncode is not None:
+            return None
+        try:
+            async with asyncio.timeout(1.5):
+                proc.stdin.write(f"FRAME {marker}\n".encode("ascii"))
+                await proc.stdin.drain()
+                while True:
+                    event = await self.read_event()
+                    if event is None:
+                        return None
+                    if event.get("type") == "frame" and event.get("requested") == marker and event.get("data"):
+                        return event
+        except (TimeoutError, OSError):
+            return None
+
     async def read_event(self, timeout: float = 5.0) -> dict[str, Any] | None:
         if not self._proc or not self._proc.stdout:
             return None
         try:
             line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
             if not line:
+                self.read_error = "eof"
                 return None
             return json.loads(line.decode("utf-8", "replace"))
-        except Exception:
+        except Exception as exc:
+            self.read_error = "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__
             return None
 
     async def close(self) -> None:
@@ -165,6 +185,97 @@ class FastScreenStream:
                     proc.terminate()
                 except Exception:
                     pass
+
+
+class ModeScreenStream:
+    """Keep one coordinate space through native stalls, fallback and recovery."""
+
+    def __init__(self, game, fps, crop, screen, rec):
+        self.game = game
+        self.fps = 8.0 if game else max(6.0, fps)
+        self.width = 480 if game else 960
+        self.crop = crop if game else None
+        self.screen = screen
+        self.rec = rec
+        self.stream = None
+        self.retry_at = self.next_frame = 0.
+        self.misses = 0
+        self.source = ""
+        self.started = False
+
+    def _log(self, source, reason=""):
+        if self.source == source:
+            return
+        self.source = source
+        log = self.rec.setdefault("capture_log", [])
+        log.append(dict(ts=time.time(), step=self.rec.get("step", 0), source=source,
+                        game=self.game, fps=self.fps, crop=self.crop, reason=reason))
+        del log[:-80]
+
+    async def close(self):
+        if self.stream:
+            stream, self.stream = self.stream, None
+            await stream.close()
+
+    async def _fallback(self, reason):
+        self._log("screencapture", reason)
+        now = time.monotonic()
+        if self.next_frame > now:
+            await asyncio.sleep(self.next_frame - now)
+        self.next_frame = time.monotonic() + 1 / self.fps
+        if self.crop:
+            sw, sh = self.screen
+            if not sw or not sh:
+                return {"type": "unavailable"}
+            x, y, right, bottom = [round(v * size / 1000) for v, size in
+                                   zip(self.crop, (sw, sh, sw, sh))]
+            data, _ = await capture_screen_local(self.width, region=(x, y, right-x, bottom-y))
+        else:
+            data, _ = await capture_screen_local(max_dim=self.width)
+        if not data:
+            return {"type": "unavailable"}
+        return dict(type="frame", data=data, source=self.source, crop=self.crop)
+
+    async def read_event(self):
+        if not self.stream and time.monotonic() >= self.retry_at:
+            stream = FastScreenStream(fps=self.fps, width=self.width, crop=self.crop,
+                                      quality=.52 if self.game else .62,
+                                      diff_thresh=0.0 if self.game else .012)
+            if await stream.start():
+                self.stream = stream
+                self.started = False
+                self.misses = 0
+            else:
+                self.retry_at = time.monotonic() + 2
+        if not self.stream:
+            return await self._fallback("native_start")
+        ev = await self.stream.read_event(timeout=.5 if self.started else 2.)
+        if ev is not None:
+            self.started = True
+            self.misses = 0
+            if ev.get("type") == "frame":
+                if self.game and ev.get("w", 0) > self.width:
+                    await self.close()
+                    self.retry_at = time.monotonic() + 2
+                    return await self._fallback("unexpected_width")
+                self._log("sck")
+                ev.update(source=self.source, crop=self.crop)
+            return ev
+        self.misses += 1
+        reason = getattr(self.stream, "read_error", "") or "native_read"
+        if self.misses >= 3 or reason != "timeout":
+            await self.close()
+            self.retry_at = time.monotonic() + 2
+        return await self._fallback(reason)
+
+    async def fresh_frame(self, marker):
+        if self.stream:
+            ev = await self.stream.fresh_frame(marker)
+            if ev:
+                self._log("sck")
+                ev.update(source=self.source, crop=self.crop)
+                return ev
+        return await self._fallback("fresh_frame")
 
 
 class ControlHud:
@@ -368,14 +479,15 @@ async def check_status() -> dict[str, Any]:
         return {"ok": False, "trusted": False, "error": str(exc)}
 
 
-async def capture_screen_local(max_dim: int = 1024) -> tuple[str, str]:
+async def capture_screen_local(max_dim: int = 1024, *, region=None) -> tuple[str, str]:
     """在服务端直接调用 macOS screencapture 截屏并压缩为 JPEG（供独立 Demo 使用）。"""
     tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
             tmp_path = f.name
         p1 = await asyncio.create_subprocess_exec(
-            "screencapture", "-x", "-t", "jpg", tmp_path,
+            "screencapture", "-x", "-t", "jpg",
+            *(["-R" + ",".join(map(str, region))] if region else ["-m"]), tmp_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -383,11 +495,14 @@ async def capture_screen_local(max_dim: int = 1024) -> tuple[str, str]:
         if p1.returncode != 0 or not os.path.isfile(tmp_path):
             return "", "image/jpeg"
         p2 = await asyncio.create_subprocess_exec(
-            "sips", "-Z", str(max_dim), "-s", "formatOptions", "65", tmp_path,
+            "sips", "--resampleWidth" if region else "-Z", str(max_dim),
+            "-s", "formatOptions", "65", tmp_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         await asyncio.wait_for(p2.wait(), timeout=5)
+        if p2.returncode:
+            return "", "image/jpeg"
         raw = Path(tmp_path).read_bytes()
         return base64.b64encode(raw).decode("ascii"), "image/jpeg"
     except Exception:
@@ -623,9 +738,20 @@ async def execute_action(args: dict[str, Any]) -> dict[str, Any]:
 
     res = await _run_helper([], stdin_obj=payload)
     if not res.get("ok"):
+        if res.get("error") == "protected_system_menu":
+            raise RuntimeError("已拦截苹果菜单或系统电源选项，未执行点击。")
         if res.get("error") == "need_accessibility":
             return {
                 "error": "macOS 尚未授予「辅助功能」权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中开启运行本服务的终端/Python 或 Loom Desktop。"
             }
         return {"error": f"桌面操作失败：{res.get('error')}"}
     return res
+
+
+async def observe_focus(reference=""):
+    """Collect a small, read-only application/window observation."""
+    try:
+        result = await _run_helper([], {"action": "observe_focus", "text": reference})
+        return result if result.get("ok") else {}
+    except Exception:
+        return {}

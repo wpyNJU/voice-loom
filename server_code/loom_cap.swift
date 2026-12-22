@@ -26,6 +26,7 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var emitted: Bool = false
     var prevThumb: [UInt8] = []
     var lastKeyTime: UInt64 = 0
+    var requestedFrame = ""
     let queue = DispatchQueue(label: "loom.cap.frame", qos: .userInteractive)
 
     init(width: Int, quality: CGFloat, fps: Double, once: Bool, crop: (Double, Double, Double, Double)? = nil, diffThreshold: Double = 0.012) {
@@ -39,7 +40,7 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
             fputs("{\"ok\":false,\"error\":\"no_display\"}\n", stderr)
             exit(1)
         }
@@ -54,7 +55,9 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let rh = max(64.0, min(dispH - ry, ((cy2 - cy1) / 1000.0) * dispH))
             cfg.sourceRect = CGRect(x: rx, y: ry, width: rw, height: rh)
             let aspect = rh / max(1.0, rw)
-            let outW = max(256, min(Int(rw.rounded()), targetWidth)) & ~1
+            let nativeScale = Double(CGDisplayCopyDisplayMode(display.displayID)?.pixelWidth ?? display.width) / dispW
+            let scale = once ? min(nativeScale, Double(targetWidth) / max(rw, rh)) : 1
+            let outW = (once ? max(2, Int((rw * scale).rounded())) : max(256, min(Int(rw.rounded()), targetWidth))) & ~1
             let outH = max(2, Int((Double(outW) * aspect).rounded()) & ~1)
             cfg.width = outW
             cfg.height = outH
@@ -142,7 +145,7 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let t0 = DispatchTime.now().uptimeNanoseconds
         let nowNs = t0
         let diff = once ? 1.0 : computeFastDiff(pixelBuffer: pb)
-        let isKey = once || (lastKeyTime == 0) || ((nowNs - lastKeyTime) >= 6_000_000_000)
+        let isKey = !requestedFrame.isEmpty || once || (lastKeyTime == 0) || ((nowNs - lastKeyTime) >= 6_000_000_000)
 
         if !isKey && diff < diffThreshold {
             // 静止帧直接跳过，不编码 JPEG，只发轻量级 skip 统计事件
@@ -161,6 +164,7 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let obj: [String: Any] = [
             "type": "frame",
+            "requested": requestedFrame,
             "seq": seq,
             "ts_ms": Int(Date().timeIntervalSince1970 * 1000),
             "keyframe": isKey,
@@ -175,6 +179,7 @@ final class FastCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             print(s)
             fflush(stdout)
         }
+        requestedFrame = ""
         if once {
             emitted = true
             Task {
@@ -234,6 +239,10 @@ if #available(macOS 12.3, *) {
     if !once {
         DispatchQueue.global(qos: .background).async {
             while let line = readLine() {
+                if line.hasPrefix("FRAME ") {
+                    let marker = String(line.dropFirst(6).prefix(32))
+                    cap.queue.async { cap.requestedFrame = marker }
+                }
                 if line.trimmingCharacters(in: .whitespacesAndNewlines) == "QUIT" {
                     exit(0)
                 }

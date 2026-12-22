@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import time
 import json
 import os
 import sys
@@ -48,6 +50,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
     async def cu_demo_ws(req):
         import cu_agent
         import cu_duplex
+        import cu_inputs
         import cu_supervisor
 
         ws = web.WebSocketResponse(heartbeat=25, max_msg_size=2_000_000)
@@ -73,7 +76,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
             for tk in ("task", "mic_task", "intent_task"):
                 t = asr_state.get(tk)
                 asr_state[tk] = None
-                if t and not t.done():
+                if t and t is not asyncio.current_task() and not t.done():
                     t.cancel()
             mp = asr_state.get("mic_proc")
             asr_state["mic_proc"] = None
@@ -106,6 +109,21 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 except Exception:
                     pass
 
+        async def _stop_from_hud():
+            await _stop_asr()
+            if not ws.closed:
+                await ws.send_json({"type": "asr_stopped"})
+
+        async def _send_pcm(aws, raw, source):
+            await aws.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(raw).decode("ascii")})
+            if len(raw) >= 2:
+                level = max(map(abs, memoryview(raw[:len(raw)//2*2]).cast("h")))
+                asr_state["peak"] = max(asr_state.get("peak", 0), level)
+                now = time.monotonic()
+                if now >= asr_state.get("meter_at", 0) and not ws.closed:
+                    await ws.send_json({"type":"asr_level", "source":source, "peak":asr_state["peak"]})
+                    asr_state.update(peak=0, meter_at=now+.25)
+
         async def _start_asr(cfg_in: dict[str, Any]) -> None:
             await _stop_asr()
             duplex.session_goal = ""
@@ -117,6 +135,8 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 return
             from cascade_peer import DOUBAO_URL, _doubao_session_cfg, _wait_session_created
             doubao_url = os.getenv("DOUBAO_REALTIME_URL", DOUBAO_URL)
+            aws = None
+            asr_state.update(peak=0, meter_at=0)
             try:
                 aws = await app["http"].ws_connect(
                     doubao_url,
@@ -132,51 +152,59 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 await aws.send_json({"type": "input_audio_unmute.commit"})
                 asr_state["ws"] = aws
             except Exception as exc:
-                await ws.send_json({"type": "asr_error", "error": f"豆包语音识别建连失败：{exc}"})
+                if aws is not None:
+                    await aws.close()
+                await ws.send_json({"type": "asr_error", "error": f"语音识别建连失败 {type(exc).__name__} {getattr(exc,'status','')}，请检查网络和 Being Token"})
                 return
 
             # 优先启动 macOS 原生 VoiceProcessingIO 录音进程（系统级硬件消除外放音乐/视频声，只收人声）
             native_aec = False
             mic_bin = STATE_DIR / "loom-mic"
-            if mic_bin.is_file():
+            mp = None
+            test_only = bool(cfg_in.get("test_only"))
+            if mic_bin.is_file() and not cfg_in.get("browser_mic"):
                 try:
                     mp = await asyncio.create_subprocess_exec(
-                        str(mic_bin),
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    status_line = await asyncio.wait_for(mp.stderr.readline(), timeout=3.5)
-                    st_obj = json.loads(status_line.decode("utf-8", "replace").strip() or "{}")
-                    if st_obj.get("ok") and mp.returncode is None:
-                        asr_state["mic_proc"] = mp
-                        native_aec = bool(st_obj.get("voice_processing", True))
-
-                        async def _native_mic_pump():
-                            import base64 as _b64
+                        str(mic_bin), *(["--aec"] if cfg_in.get("aec") else []), stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    async with asyncio.timeout(4):
+                        while line := await mp.stderr.readline():
                             try:
-                                while mp.stdout and asr_state.get("ws") is aws and not aws.closed:
-                                    chunk = await mp.stdout.read(3200)
-                                    if not chunk:
-                                        break
-                                    await aws.send_json({
-                                        "type": "input_audio_buffer.append",
-                                        "audio": _b64.b64encode(chunk).decode("ascii"),
-                                    })
-                            except asyncio.CancelledError:
-                                pass
-                            except Exception:
-                                pass
-
-                        asr_state["mic_task"] = asyncio.create_task(_native_mic_pump())
-                    else:
-                        if mp.returncode is None:
-                            mp.kill()
+                                info = json.loads(line)
+                            except ValueError:
+                                continue
+                            if info.get("ok"):
+                                asr_state["mic_proc"] = mp
+                                native_aec = bool(info.get("voice_processing"))
+                                break
+                            if info.get("error"):
+                                break
                 except Exception:
                     pass
+                finally:
+                    if mp and asr_state.get("mic_proc") is not mp and mp.returncode is None:
+                        mp.kill()
+                        await mp.wait()
+
+            async def _native_mic_pump():
+                try:
+                    while asr_state.get("ws") is aws and not aws.closed:
+                        chunk = await asyncio.wait_for(mp.stdout.readexactly(640), 2.5)
+                        await _send_pcm(aws, chunk, "系统")
+                except (asyncio.IncompleteReadError, TimeoutError):
+                    if asr_state.get("mic_proc") is not mp:
+                        return
+                    asr_state["mic_proc"] = None
+                    if mp.returncode is None:
+                        mp.kill()
+                        await mp.wait()
+                    if asr_state.get("ws") is aws and not ws.closed and not aws.closed:
+                        await ws.send_json({"type":"asr_ready", "native":False, "fallback":True})
+                except Exception:
+                    await aws.close()
 
             # 开启持续语音插话即进入控制状态：若当前无任务，弹出待命 HUD（按 ESC 退出）
-            if not duplex.active:
+            if not test_only and not duplex.active:
                 shud = computer_use.ControlHud()
                 hud_tip = (
                     "🎙️ 系统级消噪语音控制中（自动屏蔽外放音乐）· 按 ESC 退出"
@@ -185,10 +213,13 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 )
                 await shud.start(
                     hud_tip,
-                    on_stop=lambda _r: asyncio.create_task(_stop_asr()),
+                    on_stop=lambda _r: asyncio.create_task(_stop_from_hud()),
                 )
                 asr_state["hud"] = shud
-            await ws.send_json({"type": "asr_ready", "native_aec": native_aec})
+            native = asr_state.get("mic_proc") is not None
+            await ws.send_json({"type": "asr_ready", "native_aec": native_aec, "native":native})
+            if native:
+                asr_state["mic_task"] = asyncio.create_task(_native_mic_pump())
 
             async def _resolve_idle(txt):
                 try:
@@ -213,6 +244,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     app["http"],
                     txt,
                     recent_dialogue=duplex.dialogue_history,
+                    prior_state=cu_duplex.cu_state.related_state(duplex.last_success, txt),
                     active_goal="", session_goal=duplex.session_goal, frame=frame, mime=mime,
                     active_direction="",
                     is_running=False,
@@ -249,7 +281,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 if ws.closed or aws.closed or not app.get("computer_use_enabled") or duplex.active:
                     return
                 duplex.start(
-                    goal=final_goal,
+                    goal=final_goal, initial_frame=frame,
                     mode=str(c.get("mode") or "self_hosted"),
                     on_event=_on_event,
                     server_url=str(c.get("server_url") or ""),
@@ -272,9 +304,16 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                         if f.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                             break
                         e = json.loads(f.data)
+                        if e.get("type") in ("error","conversation.item.input_audio_transcription.failed") or e.get("error"):
+                            raise RuntimeError("ASR error")
+                        if e.get("type") in ("input_audio_buffer.speech_started","conversation.item.input_audio_transcription.started"):
+                            await ws.send_json({"type":"asr_speech"})
                         if e.get("type") == "conversation.item.input_audio_transcription.completed":
                             txt = (e.get("transcript") or e.get("text") or "").strip()
                             if not txt:
+                                continue
+                            if test_only:
+                                await ws.send_json({"type":"asr_test_result", "text":txt})
                                 continue
                             pending = asr_state.get("intent_task")
                             if pending and not pending.done():
@@ -303,10 +342,13 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                                 asr_state["pending_raw"] = txt
                                 asr_state["intent_task"] = asyncio.create_task(_resolve_idle(txt))
                 except asyncio.CancelledError:
+                    return
+                except Exception:
                     pass
-                except Exception as exc:
+                if asr_state.get("ws") is aws:
+                    await _stop_asr()
                     if not ws.closed:
-                        await ws.send_json({"type": "asr_error", "error": f"语音识别中断：{exc}"})
+                        await ws.send_json({"type":"asr_error","error":"语音识别服务断开，请重新开启语音。"})
 
             asr_state["task"] = asyncio.create_task(_asr_recv())
 
@@ -354,7 +396,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                 shud = computer_use.ControlHud()
                 await shud.start(
                     "🎙️ 持续语音控制在线 · 等待你的下一句指令（按 ESC 退出）",
-                    on_stop=lambda _r: asyncio.create_task(_stop_asr()),
+                    on_stop=lambda _r: asyncio.create_task(_stop_from_hud()),
                 )
                 asr_state["hud"] = shud
             # 无论是否开启持续语音，退出时都在屏幕上清晰弹出 AI 退出原因卡片（8.5秒自动消失，不遮挡点击）
@@ -366,7 +408,13 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     await _show_exit_toast(f"{prefix}{s_txt}")
 
         async def _on_done(_rec):
-            return
+            await cu_inputs.finish(_rec)
+
+        async def _capture_step():
+            rec = runner.current
+            image, mime = await computer_use.capture_screen_local()
+            cu_inputs.record(rec, "rest", image)
+            return image, mime
 
         try:
             async for frame in ws:
@@ -379,6 +427,9 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     continue
                 if kind == "asr_start":
                     await _start_asr({
+                        "browser_mic": bool(d.get("browser_mic")),
+                        "test_only": bool(d.get("test_only")),
+                        "aec": bool(d.get("aec")),
                         "mode": d.get("mode"),
                         "server_url": d.get("server_url"),
                         "api_key": d.get("api_key"),
@@ -396,9 +447,9 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     pcm = d.get("data") or ""
                     if aws and not aws.closed and isinstance(pcm, str) and pcm:
                         try:
-                            await aws.send_json({"type": "input_audio_buffer.append", "audio": pcm})
+                            await _send_pcm(aws, base64.b64decode(pcm, validate=True), "浏览器")
                         except Exception:
-                            pass
+                            await aws.close()
                 elif kind == "start":
                     if not app.get("computer_use_enabled"):
                         await ws.send_json({"type": "error", "error": "请在 macOS 的 .env 中设置 COMPUTER_USE_ENABLED=1 后重启。"})
@@ -414,7 +465,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     resume_id = str(d.get("resume_task_id") or "").strip()
                     runner.start(
                         goal=goal,
-                        capture_fn=computer_use.capture_screen_local,
+                        capture_fn=_capture_step,
                         on_event=_on_event,
                         on_done=_on_done,
                         dacall_key=os.getenv("DACALL_API_KEY", ""),
@@ -425,6 +476,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                         include_screenshots=True,
                         resume_task_id=resume_id,
                     )
+                    cu_inputs.begin(runner.current)
                 elif kind == "start_duplex":
                     if not app.get("computer_use_enabled"):
                         await ws.send_json({"type": "error", "error": "请在 macOS 的 .env 中设置 COMPUTER_USE_ENABLED=1 后重启。"})
@@ -465,7 +517,9 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     if txt:
                         duplex.steer(txt)
                 elif kind == "resume":
-                    duplex.resume(str(d.get("note") or "用户在页面点击了继续执行").strip())
+                    if not duplex.resume(str(d.get("note") or "用户在页面点击了继续执行").strip()):
+                        await ws.send_json({"type":"cu_task_event", "phase":"resume_rejected",
+                                            "message":"当前没有等待接管的任务。如任务已停止，请从最近任务断点续跑。"})
                 elif kind == "stop":
                     runner.stop("用户在 Demo 页面点击停止")
                     duplex.stop("用户在 Demo 页面点击停止")

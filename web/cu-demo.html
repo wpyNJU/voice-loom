@@ -228,7 +228,6 @@
 <body>
   <header>
     <h1>🖱️ Computer Use 多步执行 Demo <span class="pill" id="env-pill">检查环境中…</span></h1>
-    <small>启动后可控制键鼠，屏幕和语音会发送给所选服务。请关闭敏感窗口，仅连接可信服务。</small>
     <div style="display:flex;align-items:center;gap:10px;">
       <a href="/" class="pill ok" style="text-decoration:none;">📞 打开语音通话主界面</a>
       <span class="pill" id="status-pill">空闲</span>
@@ -288,6 +287,10 @@
           </label>
         </div>
         <div class="right-ctrl">
+          <label><input type="checkbox" id="browser-mic">浏览器麦克风</label>
+          <label><input type="checkbox" id="mic-aec">系统降噪</label>
+          <button class="btn-clear" id="mic-test" type="button">试音（仅转写）</button>
+          <span id="mic-level" style="font-size:12px"></span>
           <button class="btn-clear" id="btn-mic" title="点击说话直接转文字">🎙️ 语音输入</button>
           <button class="btn-clear" id="btn-clear">清空记录</button>
           <button class="btn-stop" id="btn-stop" disabled>紧急停止</button>
@@ -387,7 +390,7 @@
         sock.onopen = () => { ws = sock; resolve(sock); };
         sock.onerror = e => reject(e);
         sock.onclose = () => {
-          if (ws === sock) ws = null;
+          if (ws === sock) { ws = null; if (micActive) stopMicCapture(false); }
           if (running) {
             setRunning(false);
             setStatus('连接已断开', 'err');
@@ -414,17 +417,48 @@
         banner.textContent = '⚠️ ' + d.error;
         return;
       }
+      if (d.type === 'asr_test_result') {
+        banner.className = 'summary-banner done';
+        banner.textContent = '试音识别成功 · ' + d.text;
+        stopMicCapture(true);
+        setStatus('试音完成');
+        return;
+      }
+      if (d.type === 'asr_speech') {
+        setStatus('已检测到说话，正在识别', 'run');
+        return;
+      }
+      if (d.type === 'asr_level') {
+        lastFrame = Date.now();
+        if (d.peak) lastSound = lastFrame;
+        if (micActive) $('mic-level').textContent = d.source + ' · ' + (d.peak ? Math.round(20*Math.log10(d.peak/32768)) + ' dBFS' : '静音');
+        return;
+      }
       if (d.type === 'asr_ready') {
+        if (!micActive) return;
+        $('mic-level').textContent = d.fallback ? '系统断流，切换浏览器' : '等待声音…';
         const b = $('btn-voice-steer');
-        if (d.native_aec) {
-          b.textContent = '🔴 系统硬件消噪语音中（屏蔽外放音乐）';
+        clearInterval(micWatch);
+        lastSound = lastFrame = Date.now();
+        micWatch = setInterval(() => {
+          if (!micActive) return;
+          if (Date.now() - lastFrame > 6500 || Date.now() - lastSound > 6000) {
+            const msg = Date.now() - lastFrame > 6500 ? '未收到音频流，请检查浏览器麦克风权限或切回系统麦克风' : '输入持续为零，请检查系统输入设备、静音和输入音量';
+            stopMicCapture(true);
+            setStatus('收音异常', 'err');
+            banner.className = 'summary-banner failed';
+            banner.textContent = msg;
+          }
+        }, 500);
+        if (d.native ?? d.native_aec) {
+          b.textContent = '🔴 系统麦克风 · 停止监听';
           b.style.background = '#991b1b';
-          setStatus('🎙️ 原生系统级回声消除已开启（外放音乐已屏蔽，直接开口说话）', 'run');
+          setStatus(testOnly ? '试音中 · 仅转写，不操作桌面' : '系统麦克风已连接', 'run');
         } else {
           startBrowserMicFallback();
           b.textContent = '🔴 持续语音控制中（随时开口说）';
           b.style.background = '#991b1b';
-          setStatus('🎙️ 持续语音控制中（开口即下任务/插话）', 'run');
+          setStatus(testOnly ? '试音中 · 仅转写，不操作桌面' : '浏览器麦克风连接中', 'run');
         }
         return;
       }
@@ -462,6 +496,12 @@
           $('duplex-stats-pill').textContent = d.resumed ? `📡 断点续跑（第 ${d.step} 步）…` : '📡 全双工长连接建立中…';
         }
         setStatus(d.duplex ? '⚡ 全双工直播操控中' : (d.max_steps > 0 ? `执行中 · 0/${d.max_steps}` : '执行中 · 无步数上限'), 'run');
+      } else if (d.phase === 'zoom') {
+        const row = document.createElement('div');
+        row.className = 'summary-banner ' + (d.ok ? 'done' : 'failed');
+        row.textContent = '🔍 高清查看 · ' + (d.ok ? d.size.join(' × ') + ' px' : '未获取细节') +
+          ' · ' + d.ms + ' ms · 未操作键鼠';
+        box.appendChild(row);
       } else if (d.phase === 'task_state') {
         renderTaskState(d.subgoals || [], d.notes || [], d.facts || [], d.draft || '');
       } else if (d.phase === 'supervisor') {
@@ -490,6 +530,11 @@
         setStatus('⏸️ 等待用户接管（会话保持中）', '');
         $('human-ask-msg').textContent = d.message || 'AI 请求你接管当前操作，处理完成后点击继续。';
         $('human-ask-box').style.display = 'flex';
+      } else if (d.phase === 'human_resuming') {
+        $('human-ask-box').style.display = 'none';
+        setStatus('正在重新连接快脑，等待最新画面的回复…', '');
+      } else if (d.phase === 'resume_rejected') {
+        setStatus(d.message, 'err');
       } else if (d.phase === 'human_resumed') {
         $('human-ask-box').style.display = 'none';
         setStatus('⚡ 全双工直播操控中', 'run');
@@ -665,6 +710,8 @@
     $('btn-resume-human').onclick = () => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resume', note: '用户已完成接管，请继续执行' }));
+      } else {
+        setStatus('连接已断开，请从最近任务断点续跑。', 'err');
       }
     };
 
@@ -672,10 +719,16 @@
     let micStream = null;
     let micCtx = null;
     let micNode = null;
-    let micActive = false;
+    let micActive = false, testOnly = false, micWatch, lastFrame, lastSound, testTimer;
 
     function stopMicCapture(notifyServer = true) {
       micActive = false;
+      clearInterval(micWatch);
+      clearTimeout(testTimer);
+      $('mic-test').textContent = '试音（仅转写）';
+      $('mic-aec').disabled = false;
+      $('mic-level').textContent = '';
+      $('browser-mic').disabled = false;
       const b = $('btn-voice-steer');
       b.textContent = '🎙️ 开启持续语音操控';
       b.style.background = '#312e81';
@@ -692,10 +745,13 @@
     async function startBrowserMicFallback() {
       if (micStream) return;
       try {
-        micStream = await navigator.mediaDevices.getUserMedia({
+        const stream = await navigator.mediaDevices.getUserMedia({
           audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
+        if (!micActive) { stream.getTracks().forEach(t => t.stop()); return; }
+        micStream = stream;
         micCtx = new AudioContext();
+        await micCtx.resume();
         await micCtx.audioWorklet.addModule('/live-pcm.js');
         const src = micCtx.createMediaStreamSource(micStream);
         micNode = new AudioWorkletNode(micCtx, 'loom-pcm');
@@ -709,26 +765,38 @@
           ws.send(JSON.stringify({ type: 'audio', data: btoa(bin) }));
         };
         src.connect(micNode);
+        const mute = micCtx.createGain();
+        mute.gain.value = 0;
+        micNode.connect(mute).connect(micCtx.destination);
       } catch (err) {
         const banner = $('summary-banner');
         banner.className = 'summary-banner failed';
+        stopMicCapture(true);
         banner.textContent = `⚠️ 开启浏览器麦克风兜底失败：${err.message || err}`;
       }
     }
 
-    async function toggleMicControl() {
+    async function toggleMicControl(event) {
       if (micActive) {
         stopMicCapture(true);
         if (!running) setStatus('空闲');
         return;
       }
       try {
+        testOnly = event.currentTarget.id === 'mic-test';
         const sock = await connectWS();
         micActive = true;
+        $('mic-aec').disabled = true;
+        $('mic-test').textContent = '停止监听';
+        if (testOnly) testTimer = setTimeout(() => {
+          stopMicCapture(true);
+          setStatus('试音结束 · 未收到转写', 'err');
+        }, 30000);
+        $('browser-mic').disabled = true;
         $('btn-voice-steer').textContent = '⏳ 启动系统级消噪麦克风…';
         $('btn-mic').textContent = '🔴 停止语音操控';
         sock.send(JSON.stringify({
-          type: 'asr_start',
+          type: 'asr_start', test_only: testOnly, aec: $('mic-aec').checked, browser_mic: $('browser-mic').checked,
           mode: $('duplex-mode').value,
           server_url: $('duplex-url').value.trim(),
           api_key: $('duplex-key').value.trim(),
@@ -745,6 +813,7 @@
 
     $('btn-voice-steer').onclick = toggleMicControl;
     $('btn-mic').onclick = toggleMicControl;
+    $('mic-test').onclick = toggleMicControl;
     $('btn-stop').onclick = () => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'stop' }));

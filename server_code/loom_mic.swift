@@ -36,6 +36,7 @@ let engine = AVAudioEngine()
 let input = engine.inputNode
 
 var vpEnabled = false
+if CommandLine.arguments.contains("--aec") {
 do {
     try input.setVoiceProcessingEnabled(true)
     vpEnabled = true
@@ -52,6 +53,8 @@ do {
     emitErr(["ok": false, "warn": "voice_processing_fallback: \(error.localizedDescription)"])
 }
 
+}
+
 let inFmt = input.outputFormat(forBus: 0)
 guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
       let outFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
@@ -63,7 +66,7 @@ guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
 let stdoutHandle = FileHandle.standardOutput
 let outRatio = 16000.0 / inFmt.sampleRate
 var pcmAccum = Data()
-let chunkBytes = 3200  // 100ms @ 16kHz 16-bit mono
+let chunkBytes = 640  // 20ms @ 16kHz 16-bit mono
 
 input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { buffer, _ in
     let outFrames = AVAudioFrameCount(max(64, Int(ceil(Double(buffer.frameLength) * outRatio)) + 16))
@@ -82,7 +85,7 @@ input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { buffer, _ in
     }
 
     if (status == .haveData || status == .inputRanDry), outBuf.frameLength > 0, let ch = outBuf.int16ChannelData {
-        pcmAccum.append(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
+        pcmAccum.append(UnsafeRawBufferPointer(start: ch[0], count: Int(outBuf.frameLength) * 2).bindMemory(to: UInt8.self))
         if pcmAccum.count >= chunkBytes {
             stdoutHandle.write(pcmAccum)
             pcmAccum.removeAll(keepingCapacity: true)

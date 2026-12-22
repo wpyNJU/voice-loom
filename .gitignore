@@ -10,3 +10,8 @@ electron/node_modules/
 electron-task-spec.md
 electron/*-progress.md
 electron/*-report.md
+
+.env.*
+!.env.example
+*.key
+*.pem

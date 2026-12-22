@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>全双工 Computer Use · gpt-6.1-terra</title>
+  <style>
+    :root {
+      --bg: #0b1018;
+      --panel: #121926;
+      --card: #172033;
+      --border: #26334d;
+      --text: #e6eefc;
+      --muted: #8ea0c0;
+      --accent: #3b82f6;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    header h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pill {
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #1d283d;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .pill.ok { color: #86efac; border-color: #166534; background: #0f291a; }
+    .pill.run { color: #93c5fd; border-color: #1d4ed8; background: #102447; }
+    .pill.err { color: #fca5a5; border-color: #991b1b; background: #311216; }
+
+    main {
+      width: 100%;
+      max-width: 980px;
+      margin: 20px auto;
+      padding: 0 18px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .composer {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 78px;
+      resize: vertical;
+      background: #0d1420;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 14px;
+      line-height: 1.5;
+      outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      justify-content: space-between;
+    }
+    .left-ctrl, .right-ctrl {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    select, input[type="number"] {
+      background: #0d1420;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-run { background: var(--accent); color: #fff; }
+    .btn-stop { background: var(--red); color: #fff; }
+    .btn-clear { background: #233049; color: var(--text); }
+
+    .examples {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: #182338;
+      color: #b7c7e6;
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); color: #fff; }
+
+    .summary-banner {
+      display: none;
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: 14px;
+      line-height: 1.5;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .summary-banner.done { display: block; border-color: #166534; background: #0f291a; color: #bbf7d0; }
+    .summary-banner.failed { display: block; border-color: #991b1b; background: #311216; color: #fecaca; }
+    .summary-banner.stopped { display: block; border-color: #92400e; background: #2c1e0c; color: #fde68a; }
+
+    .steps {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .step-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: 1fr 240px;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 720px) {
+      .step-card { grid-template-columns: 1fr; }
+    }
+    .step-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #24334f;
+      color: #c7d7f4;
+    }
+    .badge.ax { background: #14532d; color: #86efac; }
+    .badge.ocr { background: #1e3a8a; color: #93c5fd; }
+    .badge.terra { background: #4c1d95; color: #ddd6fe; }
+    .step-thought { font-size: 14px; color: var(--text); margin: 4px 0 6px; }
+    .step-meta { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .thumb-wrap {
+      position: relative;
+      width: 100%;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #0a0f17;
+    }
+    .thumb-wrap img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .crosshair {
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      margin-left: -8px;
+      margin-top: -8px;
+      border: 2px solid #ff3b30;
+      border-radius: 50%;
+      background: rgba(255, 59, 48, 0.32);
+      box-shadow: 0 0 0 2px rgba(255,255,255,0.75);
+      pointer-events: none;
+    }
+    .empty {
+      text-align: center;
+      color: var(--muted);
+      padding: 36px 12px;
+      font-size: 13px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🖱️ Computer Use 多步执行 Demo <span class="pill" id="env-pill">检查环境中…</span></h1>
+    <small>启动后可控制键鼠，屏幕和语音会发送给所选服务。请关闭敏感窗口，仅连接可信服务。</small>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <a href="/" class="pill ok" style="text-decoration:none;">📞 打开语音通话主界面</a>
+      <span class="pill" id="status-pill">空闲</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="composer">
+      <textarea id="goal-input" placeholder="直接输入你想让电脑自动完成的多步任务，例如：打开 Chrome，搜索 GitHub DeskDive 并点进第一个仓库…（Cmd/Ctrl + Enter 执行）"></textarea>
+      <div class="examples">
+        <span class="chip" data-q="打开系统设置">打开系统设置</span>
+        <span class="chip" data-q="打开 Chrome，访问 https://github.com/lymvista/DeskDive">打开 Chrome 访问 DeskDive</span>
+        <span class="chip" data-q="打开访达，新建一个标签页">打开访达并新建标签页</span>
+        <span class="chip" data-q="把当前前台窗口最小化">最小化当前窗口</span>
+      </div>
+      <div class="controls">
+        <div class="left-ctrl">
+          <label style="font-size:12px;color:var(--muted);">传输架构：
+            <select id="arch-select">
+              <option value="duplex" selected>⚡ 全双工直播流（持续推帧 + 时序帧差压缩）</option>
+              <option value="rest">传统单步 HTTP（每步截图 + 请求）</option>
+            </select>
+          </label>
+          <label id="duplex-mode-wrap" style="font-size:12px;color:var(--muted);">全双工服务端：
+            <select id="duplex-mode">
+              <option value="self_hosted" selected>🚀 自部署全双工网关</option>
+              <option value="deepseek_duplex">⚡ DeepSeek V4.1 Flash 快脑 (OpenRouter 直播流)</option>
+              <option value="gemini_duplex">Gemini 4 Live 全双工</option>
+            </select>
+          </label>
+          <label id="duplex-url-wrap" style="font-size:12px;color:var(--muted);">GPU 网关地址：
+            <input id="duplex-url" type="text" value="" placeholder="默认使用 SELF_CUA_WS_URL" style="width:240px;background:#0d1420;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 10px;font-size:12px;" />
+          </label>
+          <label id="duplex-key-wrap" style="font-size:12px;color:var(--muted);">API Key：
+            <input id="duplex-key" type="password" placeholder="仅本次连接" autocomplete="off" style="width:170px;background:#0d1420;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 10px;font-size:12px;" />
+          </label>
+          <label id="duplex-fps-wrap" style="font-size:12px;color:var(--muted);">推流帧率：
+            <select id="duplex-fps">
+              <option value="1">1 fps</option>
+              <option value="2" selected>2 fps</option>
+              <option value="3">3 fps</option>
+            </select>
+          </label>
+          <label id="rest-backend-wrap" style="font-size:12px;color:var(--muted);display:none;">规划模型：
+            <select id="backend-select">
+              <option value="qwen_cua">百炼 Qwen-CUA (gui-plus ~1.6s)</option>
+              <option value="qwen4_max">百炼 qwen4-max (~2.0s)</option>
+              <option value="gpt54_mini">OpenAI gpt-5.4-mini (Priority 最快 ~1.6s)</option>
+              <option value="openai_priority" selected>OpenAI 直连 gpt-6.1-terra (Priority 极速 ~2.5s)</option>
+              <option value="dacall">Dacall gpt-6.1-terra (~4-7s)</option>
+              <option value="aliyun">百炼 qwen4-35b-a3b</option>
+              <option value="auto">自动回退（Dacall → OpenAI → 百炼）</option>
+            </select>
+          </label>
+          <label style="font-size:12px;color:var(--muted);">最大步数（0=无上限）：
+            <input id="max-steps" type="number" min="0" value="0" style="width:72px;" />
+          </label>
+        </div>
+        <div class="right-ctrl">
+          <button class="btn-clear" id="btn-mic" title="点击说话直接转文字">🎙️ 语音输入</button>
+          <button class="btn-clear" id="btn-clear">清空记录</button>
+          <button class="btn-stop" id="btn-stop" disabled>紧急停止</button>
+          <button class="btn-run" id="btn-run">开始执行</button>
+        </div>
+      </div>
+      <div id="duplex-bar" style="display:none;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--border);">
+        <span class="pill run" id="duplex-stats-pill">📡 等待推流…</span>
+        <button class="btn-clear" id="btn-voice-steer" style="background:#312e81;color:#e0e7ff;" title="开启后任务进行中随时开口说话即可实时插入指示">🎙️ 开启持续语音插话</button>
+        <input id="steer-input" type="text" placeholder="执行中直接输入插话纠偏指令（回车发送，不中断连接）…" style="flex:1;min-width:200px;background:#0d1420;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 10px;font-size:13px;" />
+        <button class="btn-clear" id="btn-steer">插话纠偏</button>
+      </div>
+      <div id="human-ask-box" style="display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;border:1.5px solid #f59e0b;background:#241a0d;color:#fef3c7;">
+        <div style="flex:1;min-width:220px;">
+          <div style="font-size:12px;font-weight:700;color:#fbbf24;margin-bottom:4px;">⏸️ AI 暂停等待你接管（会话未退出，屏幕顶部也已弹出提示卡片）</div>
+          <div id="human-ask-msg" style="font-size:14px;line-height:1.5;"></div>
+        </div>
+        <button class="btn-run" id="btn-resume-human" style="background:#16a34a;">▶ 我处理好了，继续执行</button>
+      </div>
+      <div style="font-size:12px;color:#fca5a5;">
+        🔴 安全提示：任务执行期间，屏幕顶部会出现常驻红色「AI 正在操控电脑」悬浮条；随时按键盘 <b>ESC</b> 键或点击悬浮条按钮即可立即退出控制。
+      </div>
+    </section>
+
+    <div id="summary-banner" class="summary-banner"></div>
+    <section id="task-state-box" class="composer" style="display:none;gap:8px;padding:12px 16px;">
+      <div style="font-size:13px;font-weight:600;color:#93c5fd;">📋 当前长程任务账本（已本地落盘 · 阶段性异步同步）</div>
+      <div id="subgoals-list" style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;"></div>
+      <div id="facts-list" style="font-size:12px;color:#a7f3d0;line-height:1.5;"></div>
+      <div id="draft-box" style="display:none;font-size:12px;color:#e9d5ff;background:#161026;border:1px solid #4c1d95;border-radius:8px;padding:8px 10px;white-space:pre-wrap;max-height:150px;overflow:auto;"></div>
+      <div id="notes-list" style="font-size:12px;color:var(--muted);"></div>
+    </section>
+    <section class="steps" id="steps">
+      <div class="empty">输入任务并点击「开始执行」后，这里会实时展示每一步的模型思考、定位方式（AX / OCR / Terra）、耗时和带红色点击准星的截屏。</div>
+    </section>
+    <section class="composer" style="gap:8px;padding:12px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:13px;font-weight:600;color:var(--muted);">💾 本地持久化任务记录（支持断点续跑）</span>
+        <button class="btn-clear" id="btn-refresh-tasks" style="padding:4px 10px;font-size:12px;">刷新</button>
+      </div>
+      <div id="recent-tasks" style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);">暂无本地记录</div>
+    </section>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let ws = null;
+    let running = false;
+
+    function setStatus(text, cls = '') {
+      const p = $('status-pill');
+      p.textContent = text;
+      p.className = 'pill' + (cls ? ' ' + cls : '');
+    }
+
+    function setRunning(on) {
+      running = on;
+      $('btn-run').disabled = on;
+      $('btn-stop').disabled = !on;
+    }
+
+    async function checkEnv() {
+      try {
+        const res = await fetch('/local/desktop/computer-use');
+        const d = await res.json();
+        const p = $('env-pill');
+        if (d.error) {
+          p.textContent = '检测失败 · 点击重试';
+          p.title = d.error;
+          p.className = 'pill err';
+        } else if (!d.enabled) {
+          p.textContent = '请配置 COMPUTER_USE_ENABLED=1 并重启';
+          p.className = 'pill err';
+        } else if (!d.screen_width || !d.screen_height) {
+          p.textContent = d.trusted ? '无法读取显示器 · 点击重试' : '无法读取显示器，辅助功能未通过 · 点击重试';
+          p.className = 'pill err';
+        } else if (d.trusted && d.enabled) {
+          p.textContent = `辅助功能已授权 · ${d.screen_width}×${d.screen_height}`;
+          p.className = 'pill ok';
+        } else if (!d.trusted) {
+          p.textContent = '⚠️ 缺少辅助功能权限';
+          p.className = 'pill err';
+        } else {
+          p.textContent = '⚠️ 请配置 COMPUTER_USE_ENABLED=1 并重启';
+          p.className = 'pill err';
+        }
+      } catch {
+        $('env-pill').textContent = '服务未连接';
+      }
+    }
+
+    function connectWS() {
+      return new Promise((resolve, reject) => {
+        if (ws && ws.readyState === WebSocket.OPEN) return resolve(ws);
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const sock = new WebSocket(`${proto}//${location.host}/local/cu-demo/ws`);
+        sock.onopen = () => { ws = sock; resolve(sock); };
+        sock.onerror = e => reject(e);
+        sock.onclose = () => {
+          if (ws === sock) ws = null;
+          if (running) {
+            setRunning(false);
+            setStatus('连接已断开', 'err');
+          }
+        };
+        sock.onmessage = ev => {
+          const d = JSON.parse(ev.data);
+          handleEvent(d);
+        };
+      });
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function handleEvent(d) {
+      const box = $('steps');
+      const banner = $('summary-banner');
+      if (d.type === 'error') {
+        setRunning(false);
+        setStatus('错误', 'err');
+        banner.className = 'summary-banner failed';
+        banner.textContent = '⚠️ ' + d.error;
+        return;
+      }
+      if (d.type === 'asr_ready') {
+        const b = $('btn-voice-steer');
+        if (d.native_aec) {
+          b.textContent = '🔴 系统硬件消噪语音中（屏蔽外放音乐）';
+          b.style.background = '#991b1b';
+          setStatus('🎙️ 原生系统级回声消除已开启（外放音乐已屏蔽，直接开口说话）', 'run');
+        } else {
+          startBrowserMicFallback();
+          b.textContent = '🔴 持续语音控制中（随时开口说）';
+          b.style.background = '#991b1b';
+          setStatus('🎙️ 持续语音控制中（开口即下任务/插话）', 'run');
+        }
+        return;
+      }
+      if (d.type === 'asr_stopped') {
+        stopMicCapture(false);
+        return;
+      }
+      if (d.type === 'asr_error') {
+        stopMicCapture(false);
+        banner.className = 'summary-banner failed';
+        banner.textContent = '⚠️ ' + (d.error || '语音识别异常');
+        return;
+      }
+      if (d.type === 'asr_text') {
+        const txt = d.text || '';
+        if (txt && !running) $('goal-input').value = txt;
+        const note = document.createElement('div');
+        note.className = 'summary-banner done';
+        note.style.display = 'block';
+        note.textContent = `🎙️ 听到你说：${txt}`;
+        box.appendChild(note);
+        note.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        return;
+      }
+      if (d.type !== 'cu_task_event') return;
+
+      if (d.phase === 'started') {
+        box.innerHTML = '';
+        banner.className = 'summary-banner';
+        banner.textContent = '';
+        setRunning(true);
+        renderTaskState(d.subgoals || [], d.notes || [], d.facts || [], d.draft || '');
+        if (d.duplex) {
+          $('duplex-bar').style.display = 'flex';
+          $('duplex-stats-pill').textContent = d.resumed ? `📡 断点续跑（第 ${d.step} 步）…` : '📡 全双工长连接建立中…';
+        }
+        setStatus(d.duplex ? '⚡ 全双工直播操控中' : (d.max_steps > 0 ? `执行中 · 0/${d.max_steps}` : '执行中 · 无步数上限'), 'run');
+      } else if (d.phase === 'task_state') {
+        renderTaskState(d.subgoals || [], d.notes || [], d.facts || [], d.draft || '');
+      } else if (d.phase === 'supervisor') {
+        const card = document.createElement('div');
+        card.style.cssText = 'padding:12px 14px;border-radius:10px;border:1px solid #6d28d9;background:#1b1230;color:#ede9fe;font-size:13px;line-height:1.5;';
+        const decMap = { continue: '▶ 继续推进', replan: '🔀 换策略绕路', need_human: '⏸️ 交还用户', done: '✅ 确认完成' };
+        card.innerHTML = `
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:6px;">
+            <span class="badge terra">🧠 System 2 全局反思 · 第 ${d.step} 步</span>
+            <span class="badge">${decMap[d.decision] || escapeHtml(d.decision)}</span>
+            ${d.ms ? `<span class="badge">${d.ms}ms</span>` : ''}
+            ${d.model ? `<span class="badge">${escapeHtml(d.model)}</span>` : ''}
+          </div>
+          ${d.scene_info ? `<div>场景 ${escapeHtml(d.scene_info.scene)} · 置信度 ${Math.round(100*d.scene_info.confidence)}% · ${d.scene_info.elapsed_ms}ms · ${escapeHtml(d.scene_info.evidence || '')} ${d.scene_info.transition ? '→ '+escapeHtml(d.scene_info.transition) : ''}</div>` : ''}
+          <div><b>全局判断：</b>${escapeHtml(d.analysis || '')}</div>
+          ${d.directive ? `<div style="color:#c4b5fd;margin-top:4px;"><b>下发策略：</b>${escapeHtml(d.directive)}</div>` : ''}
+        `;
+        box.appendChild(card);
+        card.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      } else if (d.phase === 'duplex_ready') {
+        $('duplex-stats-pill').textContent = `📡 长连接已就绪 · ${d.model || ''}`;
+      } else if (d.phase === 'duplex_stats') {
+        const capTag = d.cap_ms !== undefined ? ` · 采集 ${d.cap_ms}ms` : '';
+        $('duplex-stats-pill').textContent = `📡 ${d.control_mode === "game" ? "游戏" : "办公"} · ${d.fps}fps${capTag} · 采 ${d.captured} 帧 / 推 ${d.sent} 帧 / 时序压缩省 ${d.saved_pct}% (${d.bytes_kb}KB)`;
+      } else if (d.phase === 'need_human') {
+        setStatus('⏸️ 等待用户接管（会话保持中）', '');
+        $('human-ask-msg').textContent = d.message || 'AI 请求你接管当前操作，处理完成后点击继续。';
+        $('human-ask-box').style.display = 'flex';
+      } else if (d.phase === 'human_resumed') {
+        $('human-ask-box').style.display = 'none';
+        setStatus('⚡ 全双工直播操控中', 'run');
+        const note = document.createElement('div');
+        note.className = 'summary-banner done';
+        note.style.display = 'block';
+        note.textContent = `▶ 已恢复继续执行：${d.note || ''}`;
+        box.appendChild(note);
+      } else if (d.phase === 'steer_sent') {
+        const note = document.createElement('div');
+        note.className = 'summary-banner done';
+        note.style.display = 'block';
+        note.textContent = `💬 已发送中途插话纠偏：${d.text}`;
+        box.appendChild(note);
+      } else if (d.phase === 'step') {
+        const stepLabel = d.max_steps > 0 ? `第 ${d.step}/${d.max_steps} 步` : `第 ${d.step} 步`;
+        setStatus(`执行中 · ${stepLabel}`, 'run');
+        const loc = d.locate || '';
+        const locCls = loc.startsWith('AX') ? 'ax' : (loc.startsWith('OCR') ? 'ocr' : (loc ? 'terra' : ''));
+        const hasXY = d.x !== undefined && d.x !== null && d.y !== undefined && d.y !== null && ['click','double_click','right_click','move'].includes(d.action);
+        const leftPct = hasXY ? Math.max(0, Math.min(100, Number(d.x) / 10)) : 0;
+        const topPct = hasXY ? Math.max(0, Math.min(100, Number(d.y) / 10)) : 0;
+
+        const card = document.createElement('div');
+        card.className = 'step-card';
+        card.innerHTML = `
+          <div>
+            <div class="step-head">
+              <span class="badge">${stepLabel}</span>
+              <span class="badge">${escapeHtml(d.action)}</span>
+              ${loc ? `<span class="badge ${locCls}">${escapeHtml(loc)}</span>` : ''}
+              ${d.plan_ms ? `<span class="badge">规划 ${d.plan_ms}ms</span>` : ''}
+              ${d.model ? `<span class="badge">${escapeHtml(d.model)}</span>` : ''}
+            </div>
+            <div class="step-thought">${d.control ? escapeHtml('按住 ' + (d.control.held_keys.join('+') || '无') + ' · 氮气冷却 ' + d.control.boost_ready_in_ms + 'ms ' + (d.control.filtered || '')) : escapeHtml(d.thought || '执行中…')}</div>
+            <div class="step-meta">目标: ${escapeHtml(d.brief || '-')}${hasXY ? ` · 坐标: (${d.x}, ${d.y})` : ''}</div>
+          </div>
+          ${d.screenshot ? `
+            <div class="thumb-wrap">
+              <img src="${d.screenshot}" alt="step ${d.step}" />
+              ${hasXY ? `<div class="crosshair" style="left:${leftPct}%;top:${topPct}%;"></div>` : ''}
+            </div>
+          ` : ''}
+        `;
+        box.appendChild(card);
+        card.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      } else if (['done', 'failed', 'stopped'].includes(d.phase)) {
+        $('human-ask-box').style.display = 'none';
+        setRunning(false);
+        const map = {
+          done: ['已完成', 'ok', '✅'],
+          failed: ['执行中止', 'err', '⚠️'],
+          stopped: ['已停止', '', '⏹️'],
+        };
+        const [stText, stCls, icon] = map[d.phase];
+        setStatus(`${stText}（共 ${d.step} 步）`, stCls);
+        banner.className = `summary-banner ${d.phase}`;
+        banner.textContent = `${icon} ${d.summary || stText}`;
+        loadRecentTasks();
+      }
+    }
+
+    function renderTaskState(subgoals, notes, facts = [], draft = '') {
+      const box = $('task-state-box');
+      if ((!subgoals || !subgoals.length) && (!notes || !notes.length) && (!facts || !facts.length) && !draft) {
+        box.style.display = 'none';
+        return;
+      }
+      box.style.display = 'flex';
+      const icons = { done: '✅', in_progress: '🔄', failed: '❌', pending: '⬜' };
+      $('subgoals-list').innerHTML = (subgoals || []).map(s =>
+        `<span class="pill ${s.status === 'done' ? 'ok' : (s.status === 'in_progress' ? 'run' : '')}">${icons[s.status] || '⬜'} ${escapeHtml(s.title)}</span>`
+      ).join('');
+      $('facts-list').textContent = (facts && facts.length) ? (`📚 已摘录真实素材（${facts.length}条）：` + facts.slice(-5).join(' ｜ ')) : '';
+      const dbox = $('draft-box');
+      if (draft) {
+        dbox.style.display = 'block';
+        dbox.textContent = '📝 慢脑已整理总结正文：\n' + draft;
+      } else {
+        dbox.style.display = 'none';
+      }
+      $('notes-list').textContent = (notes && notes.length) ? ('避坑记录：' + notes.slice(-3).join(' ｜ ')) : '';
+    }
+
+    async function loadRecentTasks() {
+      try {
+        const res = await fetch('/local/cu-demo/tasks');
+        const data = await res.json();
+        const list = data.tasks || [];
+        const wrap = $('recent-tasks');
+        if (!list.length) {
+          wrap.textContent = '暂无本地记录';
+          return;
+        }
+        wrap.innerHTML = '';
+        for (const t of list) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:#0d1420;';
+          const stBadge = t.status === 'done' ? '✅' : (t.status === 'stopped' ? '⏹️' : (t.status === 'running' ? '🔄' : '⚠️'));
+          row.innerHTML = `<span style="color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${stBadge} <b>${escapeHtml(t.goal.slice(0, 60))}</b> <span style="color:var(--muted);">（已走 ${t.step || 0} 步 · ${escapeHtml(t.id)}）</span></span>`;
+          const btn = document.createElement('button');
+          btn.className = 'btn-clear';
+          btn.style.cssText = 'padding:4px 10px;font-size:12px;flex-shrink:0;';
+          btn.textContent = '▶ 断点续跑';
+          btn.onclick = () => {
+            $('goal-input').value = t.goal;
+            startTask(t.id);
+          };
+          row.appendChild(btn);
+          wrap.appendChild(row);
+        }
+      } catch {}
+    }
+
+    function syncArchUI() {
+      const isDuplex = $('arch-select').value === 'duplex';
+      const isSelfHosted = $('duplex-mode').value === 'self_hosted';
+      $('duplex-mode-wrap').style.display = isDuplex ? '' : 'none';
+      $('duplex-fps-wrap').style.display = isDuplex ? '' : 'none';
+      $('duplex-url-wrap').style.display = (isDuplex && isSelfHosted) ? '' : 'none';
+      $('duplex-key-wrap').style.display = (isDuplex && isSelfHosted) ? '' : 'none';
+      $('rest-backend-wrap').style.display = isDuplex ? 'none' : '';
+      if (!running) $('duplex-bar').style.display = isDuplex ? 'flex' : 'none';
+    }
+    $('arch-select').onchange = syncArchUI;
+    $('duplex-mode').onchange = syncArchUI;
+    syncArchUI();
+
+    async function startTask(resumeTaskId = '') {
+      const goal = $('goal-input').value.trim();
+      if (!goal && !resumeTaskId) return;
+      try {
+        const sock = await connectWS();
+        const isDuplex = $('arch-select').value === 'duplex';
+        if (isDuplex) {
+          sock.send(JSON.stringify({
+            type: 'start_duplex',
+            goal,
+            mode: $('duplex-mode').value,
+            server_url: $('duplex-url').value.trim(),
+            api_key: $('duplex-key').value.trim(),
+            fps: Number($('duplex-fps').value) || 2,
+            max_steps: Math.max(0, Number($('max-steps').value) || 0),
+            resume_task_id: resumeTaskId || '',
+          }));
+        } else {
+          sock.send(JSON.stringify({
+            type: 'start',
+            goal,
+            backend: $('backend-select').value,
+            max_steps: Math.max(0, Number($('max-steps').value) || 0),
+            resume_task_id: resumeTaskId || '',
+          }));
+        }
+      } catch (err) {
+        setStatus('无法连接服务', 'err');
+      }
+    }
+
+    function sendSteer() {
+      const txt = $('steer-input').value.trim();
+      if (!txt || !ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'steer', text: txt }));
+      $('steer-input').value = '';
+    }
+    $('btn-steer').onclick = sendSteer;
+    $('steer-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') sendSteer();
+    });
+
+    $('btn-run').onclick = () => startTask('');
+    $('btn-refresh-tasks').onclick = loadRecentTasks;
+    $('btn-resume-human').onclick = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resume', note: '用户已完成接管，请继续执行' }));
+      }
+    };
+
+    // 持续语音操控（走本地麦克风 live-pcm.js → 后端豆包实时 ASR，国内零延迟、屏幕实时显示你说的话，开启即进入控制态）
+    let micStream = null;
+    let micCtx = null;
+    let micNode = null;
+    let micActive = false;
+
+    function stopMicCapture(notifyServer = true) {
+      micActive = false;
+      const b = $('btn-voice-steer');
+      b.textContent = '🎙️ 开启持续语音操控';
+      b.style.background = '#312e81';
+      $('btn-mic').textContent = '🎙️ 语音操控';
+      try { if (micNode) micNode.disconnect(); } catch {}
+      try { if (micCtx) micCtx.close(); } catch {}
+      try { if (micStream) micStream.getTracks().forEach(t => t.stop()); } catch {}
+      micNode = null; micCtx = null; micStream = null;
+      if (notifyServer && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'asr_stop' }));
+      }
+    }
+
+    async function startBrowserMicFallback() {
+      if (micStream) return;
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        micCtx = new AudioContext();
+        await micCtx.audioWorklet.addModule('/live-pcm.js');
+        const src = micCtx.createMediaStreamSource(micStream);
+        micNode = new AudioWorkletNode(micCtx, 'loom-pcm');
+        micNode.port.onmessage = ev => {
+          if (!micActive || !ws || ws.readyState !== WebSocket.OPEN) return;
+          const bytes = new Uint8Array(ev.data.pcm);
+          let bin = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          ws.send(JSON.stringify({ type: 'audio', data: btoa(bin) }));
+        };
+        src.connect(micNode);
+      } catch (err) {
+        const banner = $('summary-banner');
+        banner.className = 'summary-banner failed';
+        banner.textContent = `⚠️ 开启浏览器麦克风兜底失败：${err.message || err}`;
+      }
+    }
+
+    async function toggleMicControl() {
+      if (micActive) {
+        stopMicCapture(true);
+        if (!running) setStatus('空闲');
+        return;
+      }
+      try {
+        const sock = await connectWS();
+        micActive = true;
+        $('btn-voice-steer').textContent = '⏳ 启动系统级消噪麦克风…';
+        $('btn-mic').textContent = '🔴 停止语音操控';
+        sock.send(JSON.stringify({
+          type: 'asr_start',
+          mode: $('duplex-mode').value,
+          server_url: $('duplex-url').value.trim(),
+          api_key: $('duplex-key').value.trim(),
+          fps: Number($('duplex-fps').value) || 2,
+          max_steps: Math.max(0, Number($('max-steps').value) || 0),
+        }));
+      } catch (err) {
+        stopMicCapture(false);
+        const banner = $('summary-banner');
+        banner.className = 'summary-banner failed';
+        banner.textContent = `⚠️ 开启麦克风失败：${err.message || err}`;
+      }
+    }
+
+    $('btn-voice-steer').onclick = toggleMicControl;
+    $('btn-mic').onclick = toggleMicControl;
+    $('btn-stop').onclick = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'stop' }));
+      }
+    };
+    $('btn-clear').onclick = () => {
+      $('steps').innerHTML = '<div class="empty">记录已清空，输入新任务即可开始。</div>';
+      $('summary-banner').className = 'summary-banner';
+    };
+    $('goal-input').addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !running) {
+        startTask();
+      }
+    });
+    document.querySelectorAll('.chip').forEach(el => {
+      el.onclick = () => { $('goal-input').value = el.dataset.q; $('goal-input').focus(); };
+    });
+
+    $('env-pill').style.cursor = 'pointer';
+    $('env-pill').onclick = checkEnv;
+    window.addEventListener('focus', checkEnv);
+    checkEnv();
+    loadRecentTasks();
+  </script>
+</body>
+</html>

@@ -1,0 +1,248 @@
+"""本地持久化长程任务状态存储（state/cu_tasks/<task_id>.json）。
+
+为长程 Computer Use 任务提供：
+1. 结构化任务账本（总目标、子目标清单、关键产物/避坑笔记、完整步骤日志）；
+2. 随时暂停 / ESC 退出 / 断线后的断点续跑（Resume）；
+3. 喂给模型的恒定长度上下文摘要（子目标 + 笔记 + 最近 6 步），跑 100+ 步也不失忆、不降速。
+"""
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+TASKS_DIR = ROOT_DIR / "state" / "cu_tasks"
+
+
+def _ensure_dir() -> Path:
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    return TASKS_DIR
+
+
+def _task_path(task_id: str) -> Path:
+    safe = "".join(c for c in task_id if c.isalnum() or c in ("_", "-"))
+    return _ensure_dir() / f"{safe}.json"
+
+
+def create_task(goal: str, mode: str = "duplex", max_steps: int = 0) -> dict[str, Any]:
+    tid = f"cu_{int(time.time())}_{secrets.token_hex(3)}"
+    now = time.time()
+    rec: dict[str, Any] = {
+        "id": tid,
+        "goal": goal.strip(),
+        "goal_version": 1,
+        "history_start": 0,
+        "mode": mode,
+        "status": "running",
+        "step": 0,
+        "max_steps": max(0, int(max_steps)),
+        "subgoals": [],   # [{"title": "...", "status": "pending|in_progress|done|failed"}]
+        "direction": "",  # System 2 最新明确执行方向指导（实时同步给 System 1）
+        "notes": [],      # 关键操作避坑记录（最多保留 12 条）
+        "facts": [],      # 慢脑从真实画面摘录的事实素材（作者/项目/新闻要点，最多 24 条）
+        "draft": "",      # 慢脑基于真实 facts 整理好的总结正文草稿
+        "steers": [],     # 用户中途语音/文字插话指令（最高优先级）
+        "history": [],    # 完整步骤历史
+        "summary": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+    save_task(rec)
+    return rec
+
+
+def load_task(task_id: str) -> dict[str, Any] | None:
+    p = _task_path(task_id)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_task(rec: dict[str, Any]) -> None:
+    if not rec or not rec.get("id"):
+        return
+    rec["updated_at"] = time.time()
+    p = _task_path(str(rec["id"]))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def list_recent_tasks(limit: int = 12) -> list[dict[str, Any]]:
+    d = _ensure_dir()
+    files = sorted(d.glob("cu_*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+    out: list[dict[str, Any]] = []
+    for f in files[:limit]:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            out.append({
+                "id": rec.get("id"),
+                "goal": rec.get("goal", ""),
+                "mode": rec.get("mode", ""),
+                "status": rec.get("status", ""),
+                "step": rec.get("step", 0),
+                "subgoals": rec.get("subgoals", []),
+                "notes": rec.get("notes", []),
+                "summary": rec.get("summary", ""),
+                "updated_at": rec.get("updated_at", 0),
+            })
+        except Exception:
+            continue
+    return out
+
+
+def update_plan(
+    rec: dict[str, Any],
+    subgoals: list[dict[str, Any]] | None = None,
+    note: str = "",
+    facts: list[str] | None = None,
+    draft: str = "",
+    direction: str = "",
+) -> None:
+    if isinstance(subgoals, list) and subgoals:
+        cleaned = []
+        for sg in subgoals[:12]:
+            if isinstance(sg, dict) and str(sg.get("title") or "").strip():
+                st = str(sg.get("status") or "pending").strip().lower()
+                if st not in ("pending", "in_progress", "done", "failed"):
+                    st = "pending"
+                cleaned.append({"title": str(sg["title"]).strip()[:80], "status": st})
+        if cleaned:
+            rec["subgoals"] = cleaned
+    dir_txt = (direction or "").strip()
+    if dir_txt:
+        rec["direction"] = dir_txt[:220]
+    n = (note or "").strip()
+    if n:
+        notes = rec.setdefault("notes", [])
+        if n not in notes:
+            notes.append(n[:160])
+            if len(notes) > 12:
+                del notes[:-12]
+    if isinstance(facts, list) and facts:
+        store = rec.setdefault("facts", [])
+        for f in facts:
+            fs = str(f or "").strip()[:220]
+            if fs and fs not in store:
+                store.append(fs)
+        if len(store) > 24:
+            del store[:-24]
+    d = (draft or "").strip()
+    if d:
+        rec["draft"] = d[:3000]
+    save_task(rec)
+
+
+def append_step(rec: dict[str, Any], step_obj: dict[str, Any]) -> None:
+    rec["step"] = int(step_obj.get("step") or (rec.get("step", 0) + 1))
+    step_obj.setdefault("goal_version", rec.get("goal_version", 1))
+    rec.setdefault("history", []).append(step_obj)
+    save_task(rec)
+
+
+def apply_resolved_intent(
+    rec: dict[str, Any],
+    raw_text: str,
+    resolved_goal: str,
+    direction: str = "",
+    is_new_task: bool = False,
+) -> None:
+    """将 System 2 融合上下文与纠错后的完整目标和方向写入任务账本，绝不丢失前置语境。"""
+    raw_s = (raw_text or "").strip()
+    goal_s = (resolved_goal or "").strip()
+    dir_s = (direction or "").strip()
+    if not goal_s:
+        return
+    rec["goal_version"] = rec.get("goal_version", 1) + 1
+    rec["goal"] = goal_s
+    rec["direction"] = dir_s[:220]
+    rec.update(subgoals=[], notes=[], draft="", success="", expected="")
+    if is_new_task:
+        rec["history_start"] = len(rec.get("history", []))
+        rec["facts"] = []
+        rec["steers"] = []
+        rec.pop("initial_goal", None)
+    rec.setdefault("steers", []).append({
+        "step": rec.get("step", 0), "text": goal_s, "raw": raw_s[:160], "ts": time.time(),
+    })
+    del rec["steers"][:-10]
+    save_task(rec)
+
+
+def current_history(rec):
+    history = rec.get("history") or []
+    start = rec.get("history_start", 0)
+    return history[start:] if start else history
+
+
+def format_system1_context(rec: dict[str, Any], include_shared_mem: bool = False) -> str:
+    """Only the current task may supply context. Keep the legacy flag for callers."""
+    parts = [f"【当前目标 v{rec.get('goal_version', 1)}】{rec.get('goal', '')}"]
+    goals = rec.get("subgoals") or []
+    stage = next((g for g in goals if g.get("status") == "in_progress"), None)
+    stage = stage or next((g for g in goals if g.get("status") == "pending"), {})
+    for label, value in (("完成条件", rec.get("success")), ("当前阶段", stage.get("title")),
+                         ("下一步", rec.get("direction")), ("预期变化", rec.get("expected"))):
+        if value:
+            parts.append(f"【{label}】{str(value)[:160]}")
+    notes = rec.get("notes") or []
+    if notes:
+        parts.append("【避坑】" + "；".join(notes[-2:])[:120])
+    for h in current_history(rec)[-4:]:
+        outcome = h.get("effect") or h.get("result", "")
+        parts.append(f"{h.get('action')}({str(h.get('brief',''))[:36]}) → {outcome}")
+    parts.append("根据最新画面核实效果。执行回执和画面变化都不能单独证明完成。登录、验证码、密码、支付交还用户。")
+    return "\n".join(parts)
+
+
+def observe_frame(rec, previous, current):
+    history = current_history(rec)
+    if not history or history[-1].get("effect") != "pending":
+        return None
+    effect = "unknown" if previous is None else (
+        "unchanged" if previous == current else "changed_unverified"
+    )
+    history[-1]["effect"] = effect
+    return effect
+
+
+def format_prompt_memory(rec: dict[str, Any], recent_steps: int = 6) -> str:
+    """生成固定长度的结构化任务账本（供长程任务喂给模型，防止遗忘）。"""
+    parts: list[str] = [f"【当前最高优先级总目标】{rec.get('goal', '')}（当前第 {rec.get('step', 0)} 步）"]
+    if rec.get("steers"):
+        parts.append("【用户最新原话】" + rec["steers"][-1].get("raw", "")[:160])
+    if rec.get("success"):
+        parts.append("【完成条件】" + rec["success"])
+    if rec.get("expected"):
+        parts.append("【待核实的预期变化】" + rec["expected"])
+    sgs = rec.get("subgoals") or []
+    if sgs:
+        icons = {"done": "✅", "in_progress": "🔄", "failed": "❌", "pending": "⬜"}
+        sg_lines = [f"{icons.get(s.get('status','pending'), '⬜')} {s.get('title','')}" for s in sgs]
+        parts.append("【子目标进度】\n" + "\n".join(sg_lines))
+    notes = rec.get("notes") or []
+    if notes:
+        parts.append("【操作避坑记录】\n" + "\n".join(f"- {n}" for n in notes[-6:]))
+    facts = rec.get("facts") or []
+    if facts:
+        parts.append("【已从真实画面摘录的事实素材（写总结必须严格基于此，严禁臆造）】\n" + "\n".join(f"- {f}" for f in facts[-16:]))
+    draft = (rec.get("draft") or "").strip()
+    if draft:
+        parts.append(f"【慢脑已整理好的总结草稿】\n{draft[:1600]}")
+    hist = current_history(rec)
+    if hist:
+        h_lines = [
+            f"- 第{h.get('step')}步: {h.get('action')}({h.get('brief','')}) -> {h.get('result','')} {h.get('effect','')}"
+            for h in hist[-recent_steps:]
+        ]
+        parts.append(f"【最近 {len(h_lines)} 步动作】\n" + "\n".join(h_lines))
+    else:
+        parts.append("【最近动作】尚未执行")
+    return "\n\n".join(parts)

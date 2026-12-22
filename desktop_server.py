@@ -1009,6 +1009,9 @@ def create_desktop_app() -> web.Application:
                 pass
         return resp
 
+    import cu_demo
+    cu_demo.register(app, live, get_being_token, WEB_DIR, STATE_DIR)
+
     # 注册桌面端路由
     app.router.add_get("/", serve_desktop_index)
     app.router.add_get("/web/{name}", serve_web_asset)

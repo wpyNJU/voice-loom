@@ -190,6 +190,10 @@ class Peer:
         else:
             await self.ws.send_json({"type":"input_audio_buffer.append","audio":encoded})
 
+    async def video(self, encoded, mime="image/jpeg"):
+        if encoded and self.name == "gemini":
+            await self.ws.send_json({"realtimeInput": {"video": {"mimeType": mime, "data": encoded}}})
+
     async def text(self, text):
         if self.name == "gemini":
             await self.ws.send_json({"realtimeInput":{"text":text}})

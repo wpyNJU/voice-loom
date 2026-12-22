@@ -16,60 +16,51 @@ class Controls(IsolatedAsyncioTestCase):
         self.now = 100.
         self.execute = AsyncMock(return_value={"ok": True})
         self.pad = GamePad(self.execute, set(), lambda: self.now)
-        self.pad.configure({"game_type":"racing","controls":{"boost":"space"}}, "")
         self.addAsyncCleanup(self.pad.close)
 
     async def test_pulse_and_watchdog(self):
-        await self.pad.apply(dict(action="drive", throttle=1, steering=-.5, duration_ms=200))
-        self.assertEqual(self.pad.held, {"a", "w"})
+        await self.pad.apply(dict(action="key_down",keys="j",duration_ms=550))
+        await self.pad.apply(dict(action="hotkey",keys="k"))
+        self.assertEqual(self.pad.held, {"j","k"})
         self.now += .11
         await self.pad.tick()
-        self.assertEqual(self.pad.held, {"w"})
+        self.assertEqual(self.pad.held, {"j"})
         self.now += .6
         await self.pad.tick()
         self.assertFalse(self.pad.held)
 
-    async def test_reverse_and_brake(self):
-        await self.pad.apply(dict(action="drive", throttle=1, steering=-1))
-        await self.pad.apply(dict(action="drive", throttle=1, steering=1, brake=1))
-        self.assertEqual(self.pad.held, {"s","d"})
-        self.assertEqual(self.execute.await_args_list[-2].args[0],dict(action="key_up", keys="a+w"))
+    async def test_no_assumed_pairs(self):
+        await self.pad.apply(dict(action="key_down",keys="a+d"))
+        self.assertEqual(self.pad.held, {"a","d"})
+        await self.pad.apply(dict(action="key_up",keys="a"))
+        self.assertEqual(self.pad.held, {"d"})
 
-    async def test_combo_and_cooldown(self):
-        await self.pad.apply(dict(action="hotkey", keys="space+d"))
-        self.assertEqual(self.pad.held, {"space","d"})
-        self.now += .2
-        await self.pad.tick()
-        for _ in range(19):
-            self.assertTrue((await self.pad.apply(dict(action="hotkey", keys="space")))["skipped"])
-        self.assertFalse(self.pad.held)
-        self.now += 3
-        await self.pad.apply(dict(action="hotkey", keys="space"))
-        self.assertEqual(self.pad.held, {"space"})
+    async def test_no_assumed_cooldown(self):
+        for _ in range(3):
+            await self.pad.apply(dict(action="hotkey",keys="space+z"))
+            self.assertEqual(self.pad.held, {"space","z"})
+            self.now += .1
+            await self.pad.tick()
+            self.assertFalse(self.pad.held)
 
-    async def test_legacy(self):
+    async def test_renew_only_requested(self):
         for _ in range(4):
             await self.pad.apply(dict(action="key_down",keys="w"))
         self.assertEqual(self.execute.await_count, 1)
-        await self.pad.apply(dict(action="hotkey",keys="a"))
-        first = self.pad.deadlines["a"]
-        await self.pad.apply(dict(action="hotkey",keys="a"))
-        self.assertGreater(self.pad.deadlines["a"], first)
-        await self.pad.apply(dict(action="hotkey",keys="d"))
-        self.assertEqual(self.pad.held, {"w","d"})
+        self.now += .5
+        r = await self.pad.apply(dict(action="hotkey",keys="a"))
+        self.assertEqual(r["remaining_ms"], {"w":2500,"a":80})
         await self.pad.release()
         self.assertFalse(self.pad.held)
 
-    async def test_unconfirmed_boost(self):
-        self.pad.configure({"game_type":"racing","controls":{"accelerate":"up"}}, "")
-        await self.pad.apply(dict(action="drive", throttle=1, boost=True, steering=1))
-        self.assertEqual(self.pad.held, {"up","right"})
-        self.assertTrue((await self.pad.apply(dict(action="hotkey",keys="shift")))["skipped"])
+    async def test_unsupported_combo_filtered_atomically(self):
+        for keys in ("cmd+q","ctrl+z","alt+tab"):
+            self.assertTrue((await self.pad.apply(dict(action="hotkey",keys=keys)))["skipped"])
+        self.execute.assert_not_awaited()
 
     async def test_generic_game(self):
-        self.pad.configure({"game_type":"platform"}, "")
         await self.pad.apply(dict(action="key_down",keys="right"))
-        await self.pad.apply(dict(action="hotkey",keys="up"))
+        await self.pad.apply(dict(action="hotkey",keys="up_arrow",duration_ms=250))
         self.now += .15
         await self.pad.tick()
         self.assertEqual(self.pad.held, {"right","up"})
@@ -78,7 +69,6 @@ class Controls(IsolatedAsyncioTestCase):
         self.assertEqual(self.pad.held, {"right"})
 
     async def test_platform_long_press_and_reverse(self):
-        self.pad.configure({}, "超级玛丽")
         await self.pad.apply(dict(action="key_down", keys="arrowright"))
         self.now += 1.7
         await self.pad.tick()
@@ -87,13 +77,13 @@ class Controls(IsolatedAsyncioTestCase):
         self.now += .36
         await self.pad.tick()
         self.assertEqual(self.pad.held, {"right"})
+        await self.pad.apply(dict(action="key_up",keys="right"))
         await self.pad.apply(dict(action="key_down",keys="left"))
         self.assertEqual(self.pad.held, {"left"})
         await self.pad.apply(dict(action="key_up",keys="left"))
         self.assertFalse(self.pad.held)
 
     async def test_platform_renewal_has_deadline(self):
-        self.pad.configure({"game_type":"platform"}, "")
         await self.pad.apply(dict(action="key_down", keys="right"))
         self.now += 2.9
         await self.pad.apply(dict(action="key_down", keys="right",duration_ms=20000))
@@ -103,7 +93,7 @@ class Controls(IsolatedAsyncioTestCase):
         self.assertFalse(self.pad.held)
 
     async def test_no_delayed_keys_on_disconnect(self):
-        await self.pad.apply(dict(action="drive", throttle=1, boost=True))
+        await self.pad.apply(dict(action="key_down", keys="f+shift"))
         await self.pad.close()
         self.assertFalse(self.pad.held)
         self.assertTrue(self.pad.worker.done())
@@ -159,8 +149,8 @@ class StreamTest(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(engine.computer_use, "FastScreenStream", return_value=Stream()))
         observations = iter(["menu","playing","results"])
         async def supervise(*args,**kwargs):
-            return dict(scene=next(observations, "results"), game_type="platform" if platform else "racing", confidence=.98,
-                        evidence="test", decision="continue", controls={"boost":"space"})
+            return dict(scene=next(observations, "results"), confidence=.98,
+                        evidence="test", decision="continue", game_controls="按画面提示操作")
         self.enterContext(patch.object(engine.cu_supervisor,"supervise_task",supervise))
         client = self.enterContext(patch.object(aiohttp,"ClientSession"))
         http = MagicMock()
@@ -182,7 +172,8 @@ class StreamTest(IsolatedAsyncioTestCase):
                     for act, keys in [("key_down","right"),("wait",""),("hotkey","space")]:
                         queue.put_nowait(dict(type="action",action=dict(action=act,keys=keys)))
                 else:
-                    queue.put_nowait(dict(type="action",action=dict(action="drive", throttle=1, steering=-.4)))
+                    for act, keys in [("key_down","w"),("wait",""),("hotkey","a")]:
+                        queue.put_nowait(dict(type="action",action=dict(action=act,keys=keys)))
             if len(modes)==3:
                 queue.put_nowait(dict(type="task.done"))
         async def messages():
@@ -204,22 +195,27 @@ class StreamTest(IsolatedAsyncioTestCase):
         if platform:
             self.assertEqual([a["held_keys"] for a in actions], [["right"],["right"],["right","space"]])
         else:
-            self.assertEqual(actions[0]["held_keys"], ["a","w"])
+            self.assertEqual([a["held_keys"] for a in actions], [["w"],["w"],["a","w"]])
         self.assertEqual(execute.await_args.args[0]["action"], "key_up")
 
 class Timing(TestCase):
     def test_frames(self):
-        gate = SceneGate({"goal":"开赛车"})
+        gate = SceneGate({"goal":"玩未知游戏"})
         gate.observe("older",0)
         gate.observe("latest",.25)
         self.assertEqual(gate.previous("latest",.25),"older")
         self.assertEqual(gate.previous("latest",3),"")
         self.assertTrue(gate.due("office",0))
-    def test_button_change(self):
-        pad = GamePad(AsyncMock(),set())
-        pad.configure({"game_type":"racing"},"")
-        pad.learn_boost({"scene":"playing","confidence":.93,"controls":{"boost":"shift"}})
-        self.assertEqual(pad.bind["boost"],"shift")
+    def test_prompt_is_task_independent(self):
+        prompts = [GamePad.prompt(goal, "提示") for goal in ("赛车","超级玛丽","未知游戏")]
+        self.assertEqual(len({p.split("\n")[0] for p in prompts}), 1)
+        for prompt in prompts:
+            for item in ("drive", "油门", "跳跃", "WASD"):
+                self.assertNotIn(item,prompt)
+
+    def test_unrecognized_goal_can_enter_visually(self):
+        gate = SceneGate({"goal":"试一下这个"})
+        self.assertEqual(gate.decide("office",dict(scene="playing",confidence=.96,evidence="可交互"),0,1),"game")
 
 class LoadingTests(TestCase):
     def test_loading_does_not_extend(self):

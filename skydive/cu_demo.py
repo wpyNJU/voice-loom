@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from typing import Any
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
@@ -18,7 +19,10 @@ OS_PROFILE = {"name": "macOS", "window_controls": "左上角红黄绿按钮",
               "shortcuts": "Cmd+C 复制，Cmd+V 粘贴，Cmd+L 定位地址栏"}
 
 
-def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def register(app, live, get_being_token, STATE_DIR):
     app["computer_use_enabled"] = sys.platform == "darwin" and os.getenv("COMPUTER_USE_ENABLED") == "1"
 
     def local(handler):
@@ -498,6 +502,7 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
                     max_steps = 0 if raw_ms in (None, "") else max(0, int(raw_ms))
                     resume_id = str(d.get("resume_task_id") or "").strip()
                     duplex.start(
+                        require_review=True,
                         goal=goal,
                         mode=mode,
                         on_event=_on_event,
@@ -533,5 +538,6 @@ def register(app, live, get_being_token, WEB_DIR, STATE_DIR):
 
     app.router.add_get("/local/desktop/computer-use", local(status))
     app.router.add_get("/cu-demo", local(serve_cu_demo))
+    app.router.add_get("/web/cu-demo.html", local(serve_cu_demo))
     app.router.add_get("/local/cu-demo/tasks", local(cu_demo_tasks))
     app.router.add_get("/local/cu-demo/ws", local(cu_demo_ws))

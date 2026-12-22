@@ -17,11 +17,11 @@ cp -n .env.example .env
 | 功能 | 配置 |
 | --- | --- |
 | 自部署全双工快脑（默认） | `SELF_CUA_WS_URL` 和可选的 `SELF_CUA_API_KEY`。仓库只包含客户端，需自行部署兼容网关。页面可以临时覆盖地址和密钥，环境密钥仅用于配置的地址。 |
-| 慢脑规划和语音意图解析 | 配置兼容视觉模型的 `ALIYUN_API_KEY`、`OPENAI_API_KEY` 或 `DACALL_API_KEY`。模型选择见 `server_code/cu_supervisor.py`。 |
+| 慢脑规划和语音意图解析 | 配置兼容视觉模型的 `ALIYUN_API_KEY`、`OPENAI_API_KEY` 或 `DACALL_API_KEY`。模型选择见 `skydive/cu_supervisor.py`。 |
 | 持续语音 | `BEING_TOKEN` 和兼容豆包实时协议的 `DOUBAO_REALTIME_URL`。文字任务可跳过此项。 |
 | 其他后端 | Gemini Live 使用 `GEMINI_API_KEY`，DeepSeek 使用 `OPENROUTER_API_KEY`。具体模型须在账号中可用。 |
 
-在系统设置的「隐私与安全性」中给实际启动程序（例如终端）开启辅助功能和屏幕录制，修改后完全退出并重新打开启动程序。语音模式需要麦克风权限。默认可以使用浏览器麦克风，如需优先使用原生回声消除，可先运行 `mkdir -p state && swiftc -O server_code/loom_mic.swift -o state/loom-mic`。
+在系统设置的「隐私与安全性」中给实际启动程序（例如终端）开启辅助功能和屏幕录制，修改后完全退出并重新打开启动程序。语音模式需要麦克风权限。默认可以使用浏览器麦克风，如需优先使用原生回声消除，可先运行 `mkdir -p state && swiftc -O skydive/native/loom_mic.swift -o state/loom-mic`。
 
 ```bash
 bash start_desktop.sh
@@ -36,12 +36,12 @@ bash start_desktop.sh
 1. 客户端发送 JSON 消息 `start_task`，包含 task_id、goal_version、goal、task、mode、os、screen_width 和 screen_height。服务可用 `ready` 返回模型名。
 2. 每个二进制消息是一个 12 字节大端头（Python 格式 `!BBHHIH`）加 JPEG。依次为类型 1、标志位（最低位表示强制推理）、宽、高、帧序号和保留字段 0。
 3. 服务端通过 `action` 返回 seq 和动作对象。客户端按当前目标版本筛选动作并用 `action_ack` 反馈。目标切换时以新的 `start_task` 为准，服务端应回传对应的 goal_version，避免执行旧动作。
-4. 客户端用 `interrupt` 插入指令，用 `stop_task` 结束。实现细节见 [全双工引擎](../server_code/cu_duplex.py)。
+4. 客户端用 `interrupt` 插入指令，用 `stop_task` 结束。实现细节见 [全双工引擎](../skydive/cu_duplex.py)。
 
 ## 本地测试
 
 ```bash
-PYTHONPATH=server_code ./venv/bin/python -m unittest discover -s tests -v
+PYTHONPATH=skydive:server_code ./venv/bin/python -m unittest discover -s skydive/tests -v
 ```
 
 测试使用模拟网关和桌面输入，覆盖目标更新、游戏模式切换、按键释放和本地路由。真实麦克风、录屏权限和远端模型需单独联调。

@@ -57,16 +57,21 @@ class ZoomTests(IsolatedAsyncioTestCase):
         self.assertTrue(any("睡眠" in m.get("hint","") for m in sent))
         self.assertNotIn("Yg==", str(rec))
 
-    async def test_limits_and_timeout(self):
+    async def test_repeated_zoom_after_timeout(self):
         z = zoom.Zoom()
         rec = {"id":"tmp"}
         with patch.object(zoom,"capture",AsyncMock(side_effect=TimeoutError)):
-            for _ in range(2):
+            for _ in range(13):
                 frame, hint = await z.look(dict(x=5,y=6),rec,1,AsyncMock())
                 self.assertIsNone(frame)
                 self.assertIn("禁止猜点",hint)
-            with self.assertRaises(RuntimeError):
-                await z.look(dict(x=5,y=6),rec,1,AsyncMock())
+        crop = dict(data="Yg==",w=940,h=574)
+        with patch.object(zoom,"capture",AsyncMock(return_value=crop)), patch.object(zoom.cu_inputs,"record"):
+            for _ in range(13):
+                frame, _ = await z.look(dict(x=5,y=6),rec,1,AsyncMock())
+                self.assertEqual(frame,crop)
+        self.assertEqual(len(rec["zoom_log"]),12)
+        self.assertTrue(rec["zoom_log"][-1]["ok"])
 
     async def test_protected_click(self):
         with patch.object(engine.computer_use, "_run_helper", AsyncMock(return_value=dict(ok=False,error="protected_system_menu"))):

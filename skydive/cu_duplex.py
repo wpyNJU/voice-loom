@@ -172,6 +172,7 @@ class FullDuplexRunner:
         initial_success: str = "",
         session_goal: str = "",
         initial_frame: str = "",
+        require_review: bool = False,
     ) -> None:
         previous = self._task
         if previous and not previous.done():
@@ -197,7 +198,7 @@ class FullDuplexRunner:
                 openai_key, aliyun_key, dacall_key,
                 max(0.5, min(5.0, fps)), max(0, int(max_steps)), resume_task_id,
                 initial_direction=initial_direction, initial_success=initial_success,
-                openrouter_key=openrouter_key, initial_frame=initial_frame,
+                openrouter_key=openrouter_key, initial_frame=initial_frame, require_review=require_review,
             )
 
         self._task = asyncio.create_task(run_after_cleanup())
@@ -271,6 +272,7 @@ class FullDuplexRunner:
         initial_success: str = "",
         openrouter_key: str = "",
         initial_frame: str = "",
+        require_review: bool = False,
     ) -> None:
         scope = hashlib.sha256((server_url or os.getenv("SELF_CUA_WS_URL") or "").strip().encode()).hexdigest()
         rec = cu_state.load_task(resume_task_id) if resume_task_id else None
@@ -307,6 +309,7 @@ class FullDuplexRunner:
         if mode == "self_hosted":
             rec["gateway_scope"] = scope
             cu_state.save_task(rec)
+        rec["require_review"] = require_review
         cu_inputs.begin(rec)
         cu_inputs.record(rec, "voice.initial", initial_frame)
         self.last_goal = rec.get("goal", "")
@@ -343,7 +346,7 @@ class FullDuplexRunner:
 
             resume_note = "从任务断点继续" if resume_task_id and step_count else ""
 
-            async def run_version():
+            async def run_attempt():
                 rec.pop("action_state", None)
                 rec["state_tracking"] = True
                 prior = cu_state.related_state(self.last_success, rec["goal"])
@@ -368,6 +371,72 @@ class FullDuplexRunner:
                     return await self._run_gemini_duplex(rec, gemini_key, fps, max_steps, hud, on_event)
                 return "failed", f"未知全双工模式：{mode}", rec.get("step", 0)
 
+            async def run_version():
+                nonlocal resume_note
+                rejected = 0
+                while True:
+                    result, claim, steps = await run_attempt()
+                    if result != "done" or not require_review:
+                        return result, claim, steps
+                    if self._stop_flag or not self._steer_q.empty() or not self.app.get("computer_use_enabled"):
+                        return "stopped", "验收前已停止", steps
+                    version = rec.get("goal_version", 1)
+                    entry = dict(ts=time.time(), step=steps, goal_version=version, source=mode,
+                                 claim=str(claim)[:500], decision="pending")
+                    rec.setdefault("review_log", []).append(entry)
+                    cu_state.save_task(rec)
+                    await hud.update("慢脑正在验收，已暂停桌面操作")
+                    await on_event(dict(phase="reviewing", task_id=sid, step=steps))
+                    try:
+                        verdict = await cu_supervisor.review_completion(
+                            self.app["http"], rec, claim, openai_key=openai_key,
+                            aliyun_key=aliyun_key, dacall_key=dacall_key)
+                    except asyncio.CancelledError:
+                        entry["decision"] = "cancelled"
+                        rec.pop("action_state", None)
+                        raise
+                    except Exception as exc:
+                        entry["error"] = type(exc).__name__
+                        verdict = None
+                    if (self._stop_flag or not self._steer_q.empty() or not self.app.get("computer_use_enabled")
+                            or version != rec.get("goal_version", 1)):
+                        entry["decision"] = "cancelled"
+                        return "stopped", "验收结果已失效", steps
+                    if not cu_supervisor.valid_review(verdict):
+                        entry["decision"] = "unavailable"
+                        rec.pop("action_state", None)
+                        return "failed", "慢脑未返回有效验收结果，未确认完成。可从最近任务断点续跑。", steps
+                    decision = verdict["decision"]
+                    entry.update(decision=decision, model=verdict.get("_model",""),
+                                 evidence=str(verdict.get("evidence") or "")[:500],
+                                 directive=str(verdict.get("directive") or "")[:300])
+                    if decision == "done":
+                        if rec.get("action_state"):
+                            self.last_success = rec["action_state"]
+                        return "done", str(verdict.get("user_message") or entry["evidence"]), steps
+                    rec.pop("action_state", None)
+                    if decision == "need_human":
+                        message = verdict["user_message"]
+                        self._waiting_for_human = True
+                        self._restart_on_resume = True
+                        _handoff(rec, "need_human")
+                        await hud.show_ask(message)
+                        await on_event(dict(phase="need_human", task_id=sid, step=steps, message=message))
+                        return "stopped", message, steps
+                    rejected += 1
+                    rec["direction"] = entry["directive"]
+                    rec["expected"] = ""
+                    if rejected >= 3 or (max_steps and steps >= max_steps):
+                        return "failed", "慢脑验收未通过，已暂停。"+rec["direction"], steps
+                    rec["goal_version"] = version + 1
+                    resume_note = ""
+                    cu_state.save_task(rec)
+                    await hud.update("验收未通过，继续执行：" + rec["direction"][:36])
+                    await on_event(dict(phase="review_retry", task_id=sid, step=steps,
+                                        directive=rec["direction"]))
+                    if self._stop_flag or not self._steer_q.empty() or not self.app.get("computer_use_enabled"):
+                        return "stopped", "已停止控制", steps
+
             while True:
                 if self._stop_flag or not self.app.get("computer_use_enabled"):
                     status, summary = "stopped", "已停止控制"
@@ -379,7 +448,7 @@ class FullDuplexRunner:
                     signal = asyncio.create_task(self._control_changed.wait())
                     try:
                         await asyncio.wait((worker, signal), return_when=asyncio.FIRST_COMPLETED)
-                        if self._steer_q.empty() and not (mode == "self_hosted" and self._waiting_for_human):
+                        if self._steer_q.empty() and not (self._restart_on_resume and self._waiting_for_human):
                             status, summary, step_count = await worker
                             break
                     finally:
@@ -392,7 +461,7 @@ class FullDuplexRunner:
                 # H20 may stop inference after need_human. Drain the old socket
                 # before waiting, then create a clean session on explicit resume.
                 resume_note = ""
-                if mode == "self_hosted" and self._waiting_for_human:
+                if self._restart_on_resume and self._waiting_for_human:
                     while self._resume_q.empty() and self._steer_q.empty():
                         self._control_changed.clear()
                         await self._control_changed.wait()
@@ -587,6 +656,14 @@ class FullDuplexRunner:
             if ws_conn.closed:
                 return
             ctx = cu_state.format_system1_context(rec, include_shared_mem=include_shared_mem)
+            if rec.get("require_review"):
+                ctx += "\n完成全部目标后才申请验收。请让屏幕显示实际交付结果及保存状态。"
+                last_review = (rec.get("review_log") or [{}])[-1]
+                if (last_review.get("decision") == "replan"
+                        and last_review.get("goal_version") == rec.get("goal_version", 1) - 1):
+                    ctx += "\n【上次验收未通过】" + last_review["directive"]
+                    if rec.get("draft"):
+                        ctx += "\n已有草稿：" + rec["draft"][:3000]
             if resume_note and step_count == resume_step:
                 ctx += "\n【恢复执行】" + resume_note[:120] + "。先核实新画面，从当前进度继续，勿重复已完成步骤。"
                 if rec.get("facts"):
@@ -712,6 +789,8 @@ class FullDuplexRunner:
                     full_reason = f"[当前模式:{control_mode}] {reason}"
                     if same_spot_replans >= 2:
                         full_reason += f"（注意：针对同一卡点已连续换路 {same_spot_replans} 次仍未突破，请审慎判断是否应直接输出 need_human 交还用户）"
+                    if control_mode == "game":
+                        full_reason += f" 当前按键 {pad.status()}"
                     is_game_goal = gate.interested
                     sup = await cu_supervisor.supervise_task(
                         self.app["http"],
@@ -778,7 +857,7 @@ class FullDuplexRunner:
                         "task_id": sid,
                         "step": snap_step,
                         "reason": reason,
-                        "decision": decision,
+                        "decision": "pending_review" if decision == "done" and rec.get("require_review") else decision,
                         "analysis": analysis,
                         "directive": directive,
                         "user_message": user_msg,
@@ -792,6 +871,8 @@ class FullDuplexRunner:
                         # A response based on a screen that preceded newer actions
                         # must not terminate the current task or issue a blind batch.
                         return
+                    if decision == "done" and rec.get("require_review"):
+                        return
                     if decision == "done" and not msw:
                         supervisor_stop_result["status"] = "done"
                         supervisor_stop_result["summary"] = user_msg or "全局监督确认任务已完成。"
@@ -803,10 +884,7 @@ class FullDuplexRunner:
                     async with action_exec_lock:
                         if gate.pending_exit:
                             await pad.release()
-                        if control_mode == "game" and not msw:
-                            pad.learn_boost(sup)
                         if msw:
-                            pad.configure(sup if msw == "game" else {}, rec["goal"] if msw == "game" else "")
                             await _switch_mode(ws_conn, msw, crop=sup.get("game_crop"), controls=new_gc or directive)
                             return
                     if decision == "wait" or (sup.get("scene") == "loading" and decision in ("continue", "replan")):
@@ -817,7 +895,7 @@ class FullDuplexRunner:
                             game_controls = new_gc[:180]
                         if decision == "need_human":
                             await _enter_human_pause(ws_conn, user_msg or "需要人工处理")
-                        elif directive and not gate.pending_exit:
+                        elif (directive or new_gc) and not gate.pending_exit:
                             hint = f"当前场景 {sup.get('scene','')}。{game_controls}。{directive[:120]}。按键状态 {pad.status()}"
                             await ws_conn.send_json({"type":"interrupt", "hint":hint, "text":hint, "instruction":hint})
                         return
@@ -982,9 +1060,6 @@ class FullDuplexRunner:
                 parts = [p.strip() for p in out["keys"].split("+") if p.strip()]
                 if len(parts) == 2 and parts[0] in ("ctrl", "control") and parts[1] in ("a", "c", "v", "x", "z", "l", "t", "w", "r", "f", "s", "n", "k"):
                     out["keys"] = f"cmd+{parts[1]}"
-            for field in ("throttle", "steering", "brake", "boost"):
-                if field in raw_act:
-                    out[field] = raw_act[field]
             if raw_act.get("duration_ms") is not None:
                 out["duration_ms"] = raw_act["duration_ms"]
             elif raw_act.get("duration") is not None:
@@ -1116,7 +1191,7 @@ class FullDuplexRunner:
                                     continue
                                 now_m = time.monotonic()
                                 # Scene sampling must not wait behind a slow action response.
-                                if gate.interested or control_mode == "game":
+                                if gate.interested or control_mode == "game" or gate.due(control_mode, now_m):
                                     if ev.get("type") == "frame" and ev.get("data"):
                                         latest_frame["b64"] = ev["data"]
                                         gate.observe(ev["data"], now_m)
@@ -1343,8 +1418,6 @@ class FullDuplexRunner:
                             if act == "wait":
                                 if control_mode == "game":
                                     # Video is already streaming. Never stall the receiver or renew a key here.
-                                    if not pad.platform:
-                                        await pad.release()
                                     rec["game_waits"] = rec.get("game_waits", 0) + 1
                                     await ws.send_json(dict(type="action_ack", seq=d.get("seq",step_count),
                                         action_id=d.get("action_id",""), action=act, ok=True, executed=False,
@@ -1443,8 +1516,8 @@ class FullDuplexRunner:
                                     clean_k = key_norm_map.get(clean_k, clean_k)
                                     if norm.get("keys") and clean_k in ("space", "enter", "escape", "delete", "up", "down", "left", "right"):
                                         norm["keys"] = clean_k
-                                    # 防止办公模式把修饰键误发成持续 key_down 导致卡键死循环；游戏模式下允许单独按住 shift（氮气/冲刺键）！
-                                    if act == "key_down" and clean_k in ("enter", "escape", "tab", "backspace", "home", "end"):
+                                    # 防止办公模式把修饰键误发成持续 key_down 导致卡键死循环；游戏模式下允许单独按住 shift！
+                                    if control_mode != "game" and act == "key_down" and clean_k in ("enter", "escape", "tab", "backspace", "home", "end"):
                                         norm["action"] = "hotkey"
                                         act = "hotkey"
                                     elif act == "key_down" and clean_k in ("cmd", "command", "ctrl", "control", "alt", "opt", "option") or (
@@ -1461,10 +1534,6 @@ class FullDuplexRunner:
                                         is_game_dir = True
                                         res = await pad.apply(norm)
                                         loc_tag, exec_args = "GamePad", norm
-                                        if act == "drive":
-                                            brief = f"油门 {norm.get('throttle',0)} 转向 {norm.get('steering',0)} 刹车 {norm.get('brake',0)}"
-                                    elif act == "drive":
-                                        res, loc_tag, exec_args = {"ok":False,"error":"outside_game","skipped":True}, "", norm
                                     elif act == "hotkey" and not norm.get("keys"):
                                         res = {"ok": False, "error": "请勿单独按住修饰键(cmd/ctrl/shift)，请直接发送组合键 hotkey 如 cmd+left / cmd+s"}
                                         loc_tag, exec_args = "", {"action": "hotkey"}
@@ -1591,7 +1660,7 @@ class FullDuplexRunner:
                             )
 
                             sup_reason = ""
-                            is_game_goal_now = any(k in (rec.get("goal") or "").lower() for k in ("游戏", "玩", "赛车", "马里奥", "mario", "poki", "game", "racing", "卡丁车", "吃鸡", "贪吃蛇", "2048"))
+                            is_game_goal_now = gate.interested
                             sup_interval = 10 if control_mode == "game" else (3 if is_game_goal_now else 8)
                             if in_cycle:
                                 sup_reason = "检测到重复动作循环，评估是换策略绕路还是需要人工接管"
@@ -1666,7 +1735,8 @@ class FullDuplexRunner:
             item = cu_state.action_state(rec, before, after)
             if item:
                 rec["action_state"] = item
-                self.last_success = item
+                if not rec.get("require_review"):
+                    self.last_success = item
                 if item.get("app") and item.get("observed") == "已最小化":
                     final_summary = f"本机确认：{item['app']} 原窗口已最小化。"
         return final_status, final_summary or "全双工连接已结束。", step_count
@@ -1748,7 +1818,7 @@ class FullDuplexRunner:
                 stats["sent"] += 1
                 cu_inputs.record(rec, "fast.gemini", first_b64)
                 await peer.video(first_b64, first_mime)
-            await peer.text(f"{cu_state.format_prompt_memory(rec)}\n\n请看着实时桌面画面立刻继续执行下一步。")
+            await peer.text(f"{cu_state.format_prompt_memory(rec)}\n{rec.get('direction', '')}\n请看着实时桌面画面立刻继续执行下一步。")
 
             async def push_video_loop():
                 fast_stream = computer_use.FastScreenStream(fps=fps, width=960, quality=0.62)
@@ -1985,14 +2055,14 @@ class FullDuplexRunner:
             previous = gate.previous(snap_b64, sampled)
             if not snap_b64:
                 return
-            is_gg = any(k in (rec.get("goal") or "").lower() for k in ("游戏", "玩", "赛车", "马里奥", "mario", "poki", "game", "racing"))
+            is_gg = gate.interested
 
             async def _bg():
                 nonlocal control_mode, game_crop, game_controls, human_paused
                 try:
                     sup = await cu_supervisor.supervise_task(
                         self.app["http"], rec, snap_b64, "image/jpeg",
-                        trigger_reason=f"[当前模式:{control_mode}] {reason}",
+                        trigger_reason=f"[当前模式:{control_mode}] {reason}" + (f" 当前按键 {pad.status()}" if control_mode == "game" else ""),
                         os_name=self.os_profile.get("name", "macOS"),
                         openai_key=openai_key, aliyun_key=aliyun_key, dacall_key=dacall_key,
                         fast_game_mode=(control_mode == "game" or is_gg), previous_frame=previous,
@@ -2007,18 +2077,15 @@ class FullDuplexRunner:
                     rec["scene_log"][-1]["wait_ms"] = max(0, round((loading.until - now) * 1000))
                     if gate.pending_exit or msw or started_wait:
                         await pad.release()
-                    elif control_mode == "game":
-                        pad.learn_boost(sup)
                     if msw:
                         latest_frame["b64"] = ""
                         frame_ring.clear()
                         frame_ready.clear()
-                        pad.configure(sup if msw == "game" else {},rec["goal"] if msw == "game" else "")
                     directive = str(sup.get("directive") or "").strip()
                     analysis = str(sup.get("analysis") or "").strip()
                     cu_state.update_plan(rec, sup.get("subgoals"), str(sup.get("note") or ""), facts=sup.get("extracted_facts"), draft=str(sup.get("draft") or ""), direction=directive or analysis)
                     new_gc = str(sup.get("game_controls") or "").strip()
-                    if new_gc:
+                    if new_gc and (msw == "game" or control_mode == "game"):
                         game_controls = new_gc[:180]
                     if msw == "game" and control_mode != "game":
                         raw_c = sup.get("game_crop")
@@ -2051,7 +2118,7 @@ class FullDuplexRunner:
                             await hud.show_ai_say(f"🧠 慢脑教练指挥：{directive}")
                     await on_event({
                         "phase": "supervisor", "scene_info": rec["scene_log"][-1], "task_id": sid, "step": step_count, "reason": reason,
-                        "decision": sup.get("decision", "continue"), "analysis": analysis, "directive": directive,
+                        "decision": "pending_review" if rec.get("require_review") and sup.get("decision") == "done" else sup.get("decision", "continue"), "analysis": analysis, "directive": directive,
                         "model": sup.get("_model", ""), "ms": sup.get("_ms", 0),
                     })
                 except Exception as exc:
@@ -2068,7 +2135,7 @@ class FullDuplexRunner:
                     if human_paused:
                         await asyncio.sleep(0.25)
                         continue
-                    if not latest_frame["b64"] or (control_mode == "game" and pad.platform):
+                    if not latest_frame["b64"] or control_mode == "game":
                         try:
                             await asyncio.wait_for(frame_ready.wait(), timeout=3.0)
                         except asyncio.TimeoutError:
@@ -2088,7 +2155,7 @@ class FullDuplexRunner:
                     steer_str = ("；".join(steer_notes[-2:])) if steer_notes else ""
                     if control_mode == "game":
                         sys_p = pad.prompt(rec["goal"], game_controls) + "只输出一个动作JSON，坐标0~1000。"
-                        u_txt = f"状态 {pad.status()}。{steer_str}。最近动作：" + "\n".join(hist_lines[-4:])
+                        u_txt = f"阶段建议 {rec.get('direction','')}。状态 {pad.status()}。{steer_str}。最近动作：" + "\n".join(hist_lines[-4:])
                         imgs = frame_ring[-3::2] if len(frame_ring) >= 3 else [latest_frame["b64"]]
                     else:
                         sys_p = (
@@ -2168,7 +2235,7 @@ class FullDuplexRunner:
                         await on_event({"phase": "need_human", "task_id": sid, "step": step_count, "message": msg_t})
                         continue
                     if act == "wait":
-                        if control_mode == "game" and pad.platform:
+                        if control_mode == "game":
                             rec["game_waits"] = rec.get("game_waits", 0) + 1
                             frame_ready.clear()
                         else:
@@ -2182,7 +2249,7 @@ class FullDuplexRunner:
                         "thought": str(parsed.get("reason") or parsed.get("thought") or ""),
                         "target": str(parsed.get("target") or parsed.get("app") or parsed.get("url") or ""),
                     }
-                    for k in ("x", "y", "x2", "y2", "text", "keys", "delta_x", "delta_y", "duration_ms", "press_enter","throttle","steering","brake","boost"):
+                    for k in ("x", "y", "x2", "y2", "text", "keys", "delta_x", "delta_y", "duration_ms", "press_enter"):
                         if parsed.get(k) is not None and parsed.get(k) != "":
                             norm[k] = parsed[k]
                     if isinstance(norm.get("keys"), list):
@@ -2227,7 +2294,7 @@ class FullDuplexRunner:
                         "x": exec_args.get("x"), "y": exec_args.get("y"),
                         "screenshot": f"data:{latest_frame['mime']};base64,{latest_frame['b64']}" if latest_frame["b64"] else "",
                     })
-                    is_gg_now = any(k in (rec.get("goal") or "").lower() for k in ("游戏", "玩", "赛车", "马里奥", "mario", "poki", "game", "racing"))
+                    is_gg_now = gate.interested
                     s2_int = 10 if control_mode == "game" else (3 if is_gg_now else 6)
                     if step_count == 1 or (step_count - last_supervised_step >= s2_int):
                         _spawn_s2(f"阶段同步（第 {step_count} 步）")

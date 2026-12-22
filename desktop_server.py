@@ -26,6 +26,7 @@ ENV_FILE = BASE_DIR / ".env"
 # 将下载的服务器代码加入导入路径
 if str(SERVER_CODE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_CODE_DIR))
+sys.path.insert(0, str(BASE_DIR / "skydive"))
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -1010,7 +1011,7 @@ def create_desktop_app() -> web.Application:
         return resp
 
     import cu_demo
-    cu_demo.register(app, live, get_being_token, WEB_DIR, STATE_DIR)
+    cu_demo.register(app, live, get_being_token, STATE_DIR)
 
     # 注册桌面端路由
     app.router.add_get("/", serve_desktop_index)

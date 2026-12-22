@@ -13,7 +13,7 @@ import cu_inputs
 
 PROMPT = ('小字、菜单、图标看不清时先请求只读放大：{"action":"zoom","x":500,"y":500,"w":320,"h":300}。'
           'x,y 是区域中心，宽高和中心都是全屏0~1000。也可用 wait 的 reason 写 zoom(x,y,w,h)。'
-          '同一步最多两次。所有操作按全屏坐标输出。禁止打开苹果菜单或操作睡眠、重启、关机。')
+          '所有操作按全屏坐标输出。禁止打开苹果菜单或操作睡眠、重启、关机。')
 
 
 def request(action):
@@ -88,18 +88,7 @@ async def inspect(http, url, headers, frame, goal):
 
 
 class Zoom:
-    def __init__(self):
-        self.step = None
-        self.count = 0
-        self.total = 0
-
     async def look(self, raw, rec, step, emit, observer=None):
-        if step != self.step:
-            self.step, self.count = step, 0
-        if self.count >= 2 or self.total >= 12:
-            raise RuntimeError("已达到高清查看次数上限，停止自动操作")
-        self.count += 1
-        self.total += 1
         t = time.monotonic()
         event = dict(phase="zoom", step=step, task_id=rec["id"], ok=False)
         frame = None

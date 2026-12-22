@@ -507,7 +507,7 @@
       } else if (d.phase === 'supervisor') {
         const card = document.createElement('div');
         card.style.cssText = 'padding:12px 14px;border-radius:10px;border:1px solid #6d28d9;background:#1b1230;color:#ede9fe;font-size:13px;line-height:1.5;';
-        const decMap = { continue: '▶ 继续推进', replan: '🔀 换策略绕路', need_human: '⏸️ 交还用户', done: '✅ 确认完成' };
+        const decMap = { pending_review: '等待最终验收', continue: '▶ 继续推进', replan: '🔀 换策略绕路', need_human: '⏸️ 交还用户', done: '✅ 确认完成' };
         card.innerHTML = `
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:6px;">
             <span class="badge terra">🧠 System 2 全局反思 · 第 ${d.step} 步</span>
@@ -526,6 +526,15 @@
       } else if (d.phase === 'duplex_stats') {
         const capTag = d.cap_ms !== undefined ? ` · 采集 ${d.cap_ms}ms` : '';
         $('duplex-stats-pill').textContent = `📡 ${d.control_mode === "game" ? "游戏" : "办公"} · ${d.fps}fps${capTag} · 采 ${d.captured} 帧 / 推 ${d.sent} 帧 / 时序压缩省 ${d.saved_pct}% (${d.bytes_kb}KB)`;
+      } else if (d.phase === 'reviewing') {
+        setStatus('慢脑正在验收，桌面操作已暂停', 'run');
+      } else if (d.phase === 'review_retry') {
+        setStatus('验收未通过，继续执行', 'run');
+        const note = document.createElement('div');
+        note.className = 'summary-banner';
+        note.style.display = 'block';
+        note.textContent = '验收未通过 · ' + d.directive;
+        box.appendChild(note);
       } else if (d.phase === 'need_human') {
         setStatus('⏸️ 等待用户接管（会话保持中）', '');
         $('human-ask-msg').textContent = d.message || 'AI 请求你接管当前操作，处理完成后点击继续。';
@@ -569,7 +578,7 @@
               ${d.plan_ms ? `<span class="badge">规划 ${d.plan_ms}ms</span>` : ''}
               ${d.model ? `<span class="badge">${escapeHtml(d.model)}</span>` : ''}
             </div>
-            <div class="step-thought">${d.control ? escapeHtml('按住 ' + (d.control.held_keys.join('+') || '无') + ' · 氮气冷却 ' + d.control.boost_ready_in_ms + 'ms ' + (d.control.filtered || '')) : escapeHtml(d.thought || '执行中…')}</div>
+            <div class="step-thought">${d.control ? escapeHtml('按住 ' + (d.control.held_keys.join('+') || '无') + ' · ' + Object.entries(d.control.remaining_ms || {}).map(([k,v]) => k + ' ' + v + 'ms').join(' / ') + ' ' + (d.control.filtered || '')) : escapeHtml(d.thought || '执行中…')}</div>
             <div class="step-meta">目标: ${escapeHtml(d.brief || '-')}${hasXY ? ` · 坐标: (${d.x}, ${d.y})` : ''}</div>
           </div>
           ${d.screenshot ? `

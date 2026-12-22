@@ -13,11 +13,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SWIFT_SRC = Path(__file__).resolve().parent / "loom_cu.swift"
+SWIFT_SRC = Path(__file__).resolve().parent / "native" / "loom_cu.swift"
 HELPER_BIN = ROOT_DIR / "state" / "loom-cu"
-HUD_SRC = Path(__file__).resolve().parent / "loom_hud.swift"
+HUD_SRC = Path(__file__).resolve().parent / "native" / "loom_hud.swift"
 HUD_BIN = ROOT_DIR / "state" / "loom-hud"
-CAP_SRC = Path(__file__).resolve().parent / "loom_cap.swift"
+CAP_SRC = Path(__file__).resolve().parent / "native" / "loom_cap.swift"
 CAP_BIN = ROOT_DIR / "state" / "loom-cap"
 
 SUPPORTED_ACTIONS = {
